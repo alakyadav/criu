@@ -1265,17 +1265,14 @@ int check_options(void)
 		return 1;
 #else
 		/*
-		 * The page-server protocol sends a stored byte count followed by
-		 * that many bytes of data for each page. Zero pages have a count
-		 * of zero and no data. There is no field describing multi-page
-		 * blocks (see: page_server_add_compressed()).
-		 * The streaming restore reader also assumes one block_sizes entry
-		 * per page and does not support decoding multi-page blocks
+		 * The streaming restore reader assumes one block_sizes entry per
+		 * page and does not support decoding multi-page blocks
 		 * (see: maybe_read_page_img_streamer_compressed()).
-		 * Keep these paths page-sized.
+		 * Keep --stream page-sized; local dump and --page-server dump
+		 * both support multi-page blocks.
 		 */
 		if (opts.compress_block_size == 0) {
-			if (opts.use_page_server || opts.addr || opts.stream)
+			if (opts.stream)
 				opts.compress_block_size = PAGE_SIZE;
 			else
 				opts.compress_block_size = DEFAULT_BLOCK_SIZE;
@@ -1292,20 +1289,19 @@ int check_options(void)
 	}
 
 	/*
-	 * Block compression with block size > PAGE_SIZE is currently only implemented
-	 * for the local dump and restore paths. The page-server
-	 * and image-streamer wire formats require page-sized blocks; combining them with
-	 * multi-page blocks would produce an image the receiver cannot read.
-	 * Reject the combination early.
+	 * Multi-page block compression is supported for local dump/restore and
+	 * dump/pre-dump to page-server (via PS_IOV_ADD_F_COMPRESSED_BLOCK).
+	 * Image-streamer and remote lazy-pages restore remain page-sized.
 	 */
 	if (opts.compress_mode == COMPRESS_BLOCK && opts.compress_block_size > PAGE_SIZE) {
-		if (opts.use_page_server || opts.addr) {
-			pr_err("Multi-page --compress-block is not supported with --page-server (use block size %lu)\n",
+		if (opts.stream) {
+			pr_err("Multi-page --compress-block is not supported with --stream (use block size %lu)\n",
 			       (unsigned long)PAGE_SIZE);
 			return 1;
 		}
-		if (opts.stream) {
-			pr_err("Multi-page --compress-block is not supported with --stream (use block size %lu)\n",
+		if ((opts.use_page_server || opts.addr) &&
+		    opts.mode != CR_DUMP && opts.mode != CR_PRE_DUMP) {
+			pr_err("Multi-page --compress-block is not supported with remote restore/lazy-pages (use block size %lu)\n",
 			       (unsigned long)PAGE_SIZE);
 			return 1;
 		}

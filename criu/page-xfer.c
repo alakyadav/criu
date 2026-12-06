@@ -53,7 +53,13 @@ static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
 #define PS_IOV_PARENT 5
 #define PS_IOV_ADD_F  6
 #define PS_IOV_GET    7
-#define PS_IOV_ADD_F_COMPRESSED 8
+#define PS_IOV_ADD_F_COMPRESSED	      8
+#define PS_IOV_ADD_F_COMPRESSED_BLOCK 9
+
+struct page_server_block_hdr {
+	u32 pages_per_block;
+	u32 nr_blocks;
+} __packed;
 
 #define PS_IOV_CLOSE	   0x1023
 #define PS_IOV_FORCE_CLOSE 0x1024
@@ -237,6 +243,13 @@ static void tcp_nodelay(int sk, bool on)
 }
 
 static int write_fd_full(int fd, const void *buf, size_t size);
+static int read_pipe_full(int fd, void *buf, size_t count);
+static bool block_is_all_zero(const char *buf, unsigned int nr_pages);
+
+static inline unsigned int ps_compress_block_pages(void)
+{
+	return opts.compress_block_size ? opts.compress_block_size / PAGE_SIZE : 1;
+}
 
 /* page-server xfer */
 static int write_pages_to_server(struct page_xfer *xfer, int p, unsigned long len)
@@ -332,16 +345,110 @@ static int write_pages_to_server_compressed(struct page_xfer *xfer, int p, unsig
 	return 0;
 }
 
+/*
+ * Compress multi-page blocks and send them over the network using
+ * PS_IOV_ADD_F_COMPRESSED_BLOCK. Sends a page_server_block_hdr followed by
+ * [uint32_t cs][cs bytes of payload] packed per block so each block is
+ * transmitted in a single send_full() call.
+ */
+static int write_pages_to_server_compressed_block(struct page_xfer *xfer, int p, unsigned long len)
+{
+	unsigned int block_pages = ps_compress_block_pages();
+	unsigned long nr_pages;
+	unsigned long nr_blocks;
+	unsigned long pages_done = 0;
+	int acceleration = LZ4_DEFAULT_ACCELERATION;
+	struct page_server_block_hdr hdr;
+	size_t block_bytes_max, cap;
+	char *src_buf = NULL, *wire_buf = NULL;
+	int rc = -1;
+
+	if (len % PAGE_SIZE) {
+		pr_err("Unaligned compressed block transfer length %lu\n", len);
+		return -1;
+	}
+	if (block_pages == 0 || block_pages > MAX_BLOCK_PAGES) {
+		pr_err("Invalid page-server block_pages %u\n", block_pages);
+		return -1;
+	}
+
+	nr_pages = len / PAGE_SIZE;
+	nr_blocks = block_nr_blocks(nr_pages, block_pages);
+	if ((uint64_t)nr_blocks > UINT32_MAX) {
+		pr_err("Too many compressed blocks for page-server transfer: %lu\n", nr_blocks);
+		return -1;
+	}
+
+	if (opts.compress_acceleration)
+		acceleration = opts.compress_acceleration;
+
+	hdr.pages_per_block = block_pages;
+	hdr.nr_blocks = (u32)nr_blocks;
+	if (send_full(xfer->sk, &hdr, sizeof(hdr), "compressed block header"))
+		return -1;
+
+	block_bytes_max = (size_t)block_pages * PAGE_SIZE;
+	cap = BLOCK_COMPRESSED_SIZE_BOUND(block_pages);
+	src_buf = xmalloc(block_bytes_max);
+	wire_buf = xmalloc(sizeof(uint32_t) + cap);
+	if (!src_buf || !wire_buf)
+		goto out;
+
+	while (pages_done < nr_pages) {
+		unsigned long pages_left = nr_pages - pages_done;
+		unsigned int this_block = pages_left < block_pages ? (unsigned int)pages_left : block_pages;
+		size_t block_bytes = (size_t)this_block * PAGE_SIZE;
+		uint32_t cs;
+
+		if (read_pipe_full(p, src_buf, block_bytes))
+			goto out;
+		pages_done += this_block;
+
+		if (xfer->force_raw) {
+			if (block_is_all_zero(src_buf, this_block)) {
+				cs = 0;
+			} else {
+				cs = (uint32_t)block_bytes;
+				memcpy(wire_buf + sizeof(uint32_t), src_buf, block_bytes);
+			}
+		} else {
+			int r = compress_block(src_buf, this_block, wire_buf + sizeof(uint32_t), cap, acceleration);
+
+			if (r < 0)
+				goto out;
+			cs = (uint32_t)r;
+		}
+
+		memcpy(wire_buf, &cs, sizeof(cs));
+		if (send_full(xfer->sk, wire_buf, sizeof(cs) + cs, "compressed block"))
+			goto out;
+	}
+
+	rc = 0;
+out:
+	xfree(src_buf);
+	xfree(wire_buf);
+	return rc;
+}
+
 static int write_pagemap_to_server(struct page_xfer *xfer, struct iovec *iov, u32 flags)
 {
-	struct page_server_iov pi = {
-		.cmd = encode_ps_cmd(opts.compress_mode ? PS_IOV_ADD_F_COMPRESSED : PS_IOV_ADD_F, flags),
-		.nr_pages = iov->iov_len / PAGE_SIZE,
-		.vaddr = encode_pointer(iov->iov_base),
-		.dst_id = xfer->dst_id,
-	};
+	u32 ps_cmd = PS_IOV_ADD_F;
 
-	return send_psi(xfer->sk, &pi);
+	if (opts.compress_mode) {
+		ps_cmd = ps_compress_block_pages() > 1 ? PS_IOV_ADD_F_COMPRESSED_BLOCK : PS_IOV_ADD_F_COMPRESSED;
+	}
+
+	{
+		struct page_server_iov pi = {
+			.cmd = encode_ps_cmd(ps_cmd, flags),
+			.nr_pages = iov->iov_len / PAGE_SIZE,
+			.vaddr = encode_pointer(iov->iov_base),
+			.dst_id = xfer->dst_id,
+		};
+
+		return send_psi(xfer->sk, &pi);
+	}
 }
 
 static void close_server_xfer(struct page_xfer *xfer)
@@ -358,7 +465,12 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
 
 	xfer->sk = page_server_sk;
 	xfer->write_pagemap = write_pagemap_to_server;
-	xfer->write_pages = opts.compress_mode ? write_pages_to_server_compressed : write_pages_to_server;
+	if (!opts.compress_mode)
+		xfer->write_pages = write_pages_to_server;
+	else if (ps_compress_block_pages() > 1)
+		xfer->write_pages = write_pages_to_server_compressed_block;
+	else
+		xfer->write_pages = write_pages_to_server_compressed;
 	xfer->close = close_server_xfer;
 	xfer->dst_id = encode_pm(fd_type, img_id);
 	xfer->parent = NULL;
@@ -1748,6 +1860,131 @@ static int page_server_add_compressed(int sk, struct page_server_iov *pi, u32 fl
 	return 0;
 }
 
+/*
+ * Receive pre-compressed multi-page blocks from the network
+ * (PS_IOV_ADD_F_COMPRESSED_BLOCK). The client sends a page_server_block_hdr
+ * followed by [uint32_t cs][cs bytes] for each block. Zero blocks send cs=0
+ * with no payload; raw blocks send cs=cur_pages*PAGE_SIZE.
+ */
+static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, u32 flags)
+{
+	struct page_xfer *lxfer = &cxfer.loc_xfer;
+	struct iovec iov;
+	struct page_server_block_hdr hdr;
+	unsigned long expected_blocks;
+	uint32_t *block_sizes = NULL;
+	char *buf = NULL;
+	uint64_t total_compressed_size = 0;
+	bool all_raw = true;
+	bool payload_started = false;
+	uint32_t i;
+	int ret = -1;
+
+	if (validate_page_server_iov(pi, flags))
+		return -1;
+	pr_debug("Adding compressed blocks %" PRIx64 " - %" PRIx64 "\n",
+		 pi->vaddr, pi->vaddr + pi->nr_pages * PAGE_SIZE);
+
+	if (prep_loc_xfer(pi))
+		return -1;
+
+	psi2iovec(pi, &iov);
+
+	if (!(flags & PE_PRESENT)) {
+		if (write_pagemap_loc(lxfer, &iov, flags))
+			return -1;
+		return 0;
+	}
+
+	if (opts.auto_dedup && lxfer->parent != NULL) {
+		if (dedup_one_iovec(lxfer->parent, encode_pointer(iov.iov_base), iov.iov_len) == -1) {
+			pr_err("Auto-deduplication failed\n");
+			return -1;
+		}
+	}
+
+	if (recv_full(sk, &hdr, sizeof(hdr), "compressed block header"))
+		return -1;
+
+	if (hdr.pages_per_block == 0 || hdr.pages_per_block > MAX_BLOCK_PAGES) {
+		pr_err("Invalid pages_per_block %u from network\n", hdr.pages_per_block);
+		return -1;
+	}
+
+	expected_blocks = block_nr_blocks(pi->nr_pages, hdr.pages_per_block);
+	if (hdr.nr_blocks == 0 || (unsigned long)hdr.nr_blocks != expected_blocks ||
+	    (size_t)hdr.nr_blocks > SIZE_MAX / sizeof(uint32_t)) {
+		pr_err("Invalid block count %u (expected %lu) from network\n", hdr.nr_blocks, expected_blocks);
+		return -1;
+	}
+
+	block_sizes = xmalloc((size_t)hdr.nr_blocks * sizeof(uint32_t));
+	buf = xmalloc((size_t)hdr.pages_per_block * PAGE_SIZE);
+	if (!block_sizes || !buf)
+		goto out;
+
+	for (i = 0; i < hdr.nr_blocks; i++) {
+		unsigned long pages_done = (unsigned long)i * hdr.pages_per_block;
+		unsigned long pages_left = pi->nr_pages - pages_done;
+		unsigned int cur_pages = pages_left < hdr.pages_per_block ? (unsigned int)pages_left :
+									    hdr.pages_per_block;
+		size_t block_bytes = (size_t)cur_pages * PAGE_SIZE;
+		uint32_t cs;
+
+		if (recv_full(sk, &cs, sizeof(cs), "compressed block size"))
+			goto out;
+
+		if (cs > block_bytes) {
+			pr_err("Invalid compressed block size %u (max %zu) from network\n", cs, block_bytes);
+			goto out;
+		}
+
+		block_sizes[i] = cs;
+		total_compressed_size += cs;
+		if (cs != block_bytes)
+			all_raw = false;
+
+		if (cs > 0) {
+			if (!payload_started) {
+				payload_started = true;
+				if (cs == block_bytes && align_pages_image_payload(lxfer, &flags))
+					goto out;
+			}
+			if (recv_full(sk, buf, cs, "compressed block data"))
+				goto out;
+			if (write_pages_image_data(lxfer, buf, cs))
+				goto out;
+		}
+	}
+
+	{
+		PagemapEntry pe = PAGEMAP_ENTRY__INIT;
+		PagemapBlocks blocks = PAGEMAP_BLOCKS__INIT;
+
+		pe.vaddr = encode_pointer(iov.iov_base);
+		pe.nr_pages = pi->nr_pages;
+		pe.has_flags = true;
+		pe.flags = flags;
+		pe.has_nr_pages = true;
+		if (!all_raw) {
+			blocks.block_sizes = block_sizes;
+			blocks.n_block_sizes = hdr.nr_blocks;
+			blocks.total_payload_size = total_compressed_size;
+			blocks.pages_per_block = hdr.pages_per_block;
+			pe.blocks = &blocks;
+		}
+
+		if (pb_write_one(lxfer->pmi, &pe, PB_PAGEMAP) < 0)
+			goto out;
+	}
+
+	ret = 0;
+out:
+	xfree(buf);
+	xfree(block_sizes);
+	return ret;
+}
+
 static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
 {
 	size_t len;
@@ -1933,6 +2170,12 @@ static int page_server_serve(int sk)
 			u32 flags = decode_ps_flags(pi.cmd);
 
 			ret = page_server_add_compressed(sk, &pi, flags);
+			break;
+		}
+		case PS_IOV_ADD_F_COMPRESSED_BLOCK: {
+			u32 flags = decode_ps_flags(pi.cmd);
+
+			ret = page_server_add_compressed_block(sk, &pi, flags);
 			break;
 		}
 		case PS_IOV_ADD_F:

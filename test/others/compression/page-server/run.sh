@@ -124,4 +124,7 @@ check_invalid_threads ""
 check_valid_threads 0 $((PORT + 1))
 check_valid_threads 1 $((PORT + 2))
 
+PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+	python3 ./verify_block_xfer.py "${CRIU}" $((PORT + 3))
+
 echo "Test PASSED"
