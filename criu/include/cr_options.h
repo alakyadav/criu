@@ -275,6 +275,13 @@ struct cr_options {
 	 */
 	unsigned int compress_threads;
 
+	/*
+	 * Number of parallel TCP data connections for page-server transfers.
+	 * 1 (default) uses the single control/data socket; 2..64 open
+	 * additional data streams to the same port with ordered reassembly.
+	 */
+	unsigned int page_server_streams;
+
 	/* This stores which method to use for file validation. */
 	int file_validation_method;
 

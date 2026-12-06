@@ -923,6 +923,15 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 		opts.compress_threads = req->compress_threads;
 	}
 
+	if (req->has_page_server_streams) {
+		if (req->page_server_streams < 1 || req->page_server_streams > 64) {
+			pr_err("Invalid page_server_streams value %u (must be 1..64)\n",
+			       req->page_server_streams);
+			goto err;
+		}
+		opts.page_server_streams = req->page_server_streams;
+	}
+
 	if (check_options())
 		goto err;
 

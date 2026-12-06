@@ -532,6 +532,21 @@ int criu_set_compress_threads(unsigned int threads)
 	return criu_local_set_compress_threads(global_opts, threads);
 }
 
+int criu_local_set_page_server_streams(criu_opts *opts, unsigned int streams)
+{
+	if (streams < 1 || streams > 64)
+		return -EINVAL;
+
+	opts->rpc->has_page_server_streams = true;
+	opts->rpc->page_server_streams = streams;
+	return 0;
+}
+
+int criu_set_page_server_streams(unsigned int streams)
+{
+	return criu_local_set_page_server_streams(global_opts, streams);
+}
+
 void criu_local_set_auto_dedup(criu_opts *opts, bool auto_dedup)
 {
 	opts->rpc->has_auto_dedup = true;

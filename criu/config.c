@@ -455,6 +455,7 @@ int init_opts(void)
 	opts.ghost_fiemap = FIEMAP_DEFAULT;
 	opts.decompress_threads = 1;
 	opts.compress_threads = 1;
+	opts.page_server_streams = 1;
 
 	if (cr_plugin_options_init())
 		return -1;
@@ -788,6 +789,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		{ "decompress-threads", required_argument, 0, 1104 },
 		{ "plugin-option", required_argument, 0, 1105 },
 		{ "compress-threads", required_argument, 0, 1106 },
+		{ "page-server-streams", required_argument, 0, 1107 },
 		{},
 	};
 
@@ -959,6 +961,21 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 				return 1;
 			}
 			opts.compress_threads = (unsigned int)n;
+			break;
+		}
+		case 1107: {
+			char *endptr;
+			long n;
+
+			errno = 0;
+			n = strtol(optarg, &endptr, 10);
+			if (errno == ERANGE || endptr == optarg || *endptr != '\0' ||
+			    n < 1 || n > 64) {
+				pr_err("Invalid --page-server-streams value '%s' (must be 1..64)\n",
+				       optarg);
+				return 1;
+			}
+			opts.page_server_streams = (unsigned int)n;
 			break;
 		}
 		case 1043: {
@@ -1354,6 +1371,17 @@ int check_options(void)
 		if (opts.ps_socket <= STDERR_FILENO && opts.daemon_mode) {
 			pr_err("Standard file descriptors will be closed"
 			       " in daemon mode\n");
+			return 1;
+		}
+	}
+
+	if (opts.page_server_streams > 1) {
+		if (opts.ps_socket != -1) {
+			pr_err("--page-server-streams > 1 cannot be used with --ps-socket\n");
+			return 1;
+		}
+		if (opts.lazy_pages || opts.mode == CR_LAZY_PAGES) {
+			pr_err("--page-server-streams > 1 is not supported with lazy-pages\n");
 			return 1;
 		}
 	}

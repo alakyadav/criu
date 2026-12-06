@@ -405,3 +405,206 @@ err:
 	tls_terminate_session(true);
 	return -1;
 }
+
+struct tls_conn {
+	gnutls_session_t session;
+	gnutls_certificate_credentials_t x509_cred;
+	int sk;
+	bool handshake_done;
+};
+
+static ssize_t _tls_conn_push_cb(void *p, const void *data, size_t sz)
+{
+	struct tls_conn *conn = p;
+	ssize_t ret = send(conn->sk, data, sz, MSG_NOSIGNAL);
+
+	if (ret < 0 && errno != EAGAIN) {
+		int _errno = errno;
+
+		pr_perror("TLS conn push callback send failed");
+		errno = _errno;
+	}
+	return ret;
+}
+
+static ssize_t _tls_conn_pull_cb(void *p, void *data, size_t sz)
+{
+	struct tls_conn *conn = p;
+	ssize_t ret = recv(conn->sk, data, sz, 0);
+
+	if (ret < 0 && errno != EAGAIN) {
+		int _errno = errno;
+
+		pr_perror("TLS conn pull callback recv failed");
+		errno = _errno;
+	}
+	return ret;
+}
+
+void tls_conn_terminate(struct tls_conn *conn, bool async)
+{
+	int ret;
+
+	if (!conn)
+		return;
+
+	if (conn->session) {
+		if (conn->handshake_done) {
+			do {
+				ret = gnutls_bye(conn->session, async ? GNUTLS_SHUT_WR : GNUTLS_SHUT_RDWR);
+			} while (ret == GNUTLS_E_AGAIN || ret == GNUTLS_E_INTERRUPTED);
+		}
+		gnutls_deinit(conn->session);
+	}
+	if (conn->x509_cred)
+		gnutls_certificate_free_credentials(conn->x509_cred);
+	xfree(conn);
+}
+
+ssize_t tls_conn_send(struct tls_conn *conn, const void *buf, size_t len)
+{
+	ssize_t ret;
+
+	ret = gnutls_record_send(conn->session, buf, len);
+	if (ret < 0) {
+		switch (ret) {
+		case GNUTLS_E_AGAIN:
+			errno = EAGAIN;
+			break;
+		case GNUTLS_E_INTERRUPTED:
+			errno = EINTR;
+			break;
+		case GNUTLS_E_UNEXPECTED_PACKET_LENGTH:
+			errno = ENOMSG;
+			break;
+		default:
+			tls_perror("Failed to send TLS stream data", ret);
+			errno = EIO;
+			break;
+		}
+		return -1;
+	}
+	return ret;
+}
+
+ssize_t tls_conn_recv(struct tls_conn *conn, void *buf, size_t len)
+{
+	ssize_t ret;
+
+	ret = gnutls_record_recv(conn->session, buf, len);
+	if (ret < 0) {
+		switch (ret) {
+		case GNUTLS_E_AGAIN:
+			errno = EAGAIN;
+			break;
+		case GNUTLS_E_INTERRUPTED:
+			errno = EINTR;
+			break;
+		default:
+			tls_perror("Failed to receive TLS stream data", ret);
+			errno = EIO;
+			break;
+		}
+		return -1;
+	}
+	return ret;
+}
+
+struct tls_conn *tls_conn_init(int sockfd, bool is_server)
+{
+	struct tls_conn *conn;
+	char *cacert = opts.tls_cacert ? opts.tls_cacert : CRIU_CACERT;
+	char *cacrl = opts.tls_cacrl ? opts.tls_cacrl : CRIU_CACRL;
+	char *cert = opts.tls_cert ? opts.tls_cert : CRIU_CERT;
+	char *key = opts.tls_key ? opts.tls_key : CRIU_KEY;
+	gnutls_x509_crt_fmt_t pem = GNUTLS_X509_FMT_PEM;
+	unsigned int flags = is_server ? GNUTLS_SERVER : GNUTLS_CLIENT;
+	unsigned int status = 0;
+	const char *hostname = opts.tls_no_cn_verify ? NULL : opts.addr;
+	int ret;
+
+	if (!opts.tls)
+		return NULL;
+
+	conn = xzalloc(sizeof(*conn));
+	if (!conn)
+		return NULL;
+	conn->sk = sockfd;
+
+	ret = gnutls_certificate_allocate_credentials(&conn->x509_cred);
+	if (ret != GNUTLS_E_SUCCESS) {
+		tls_perror("Failed to allocate stream x509 credentials", ret);
+		goto err;
+	}
+	if (!opts.tls_cacert) {
+		ret = gnutls_certificate_set_x509_system_trust(conn->x509_cred);
+		if (ret < 0) {
+			tls_perror("Failed to load default trusted CAs", ret);
+			goto err;
+		}
+	}
+	ret = gnutls_certificate_set_x509_trust_file(conn->x509_cred, cacert, pem);
+	if (ret == 0 && opts.tls_cacert) {
+		pr_err("No trusted CA certificates added (%s)\n", cacert);
+		goto err;
+	}
+	if (!access(cacrl, R_OK)) {
+		ret = gnutls_certificate_set_x509_crl_file(conn->x509_cred, cacrl, pem);
+		if (ret < 0) {
+			tls_perror("Can't set certificate revocation list", ret);
+			goto err;
+		}
+	} else if (opts.tls_cacrl) {
+		pr_perror("Can't read certificate revocation list %s", cacrl);
+		goto err;
+	}
+	ret = gnutls_certificate_set_x509_key_file(conn->x509_cred, cert, key, pem);
+	if (ret != GNUTLS_E_SUCCESS) {
+		tls_perror("Failed to set stream certificate/key pair", ret);
+		goto err;
+	}
+
+	ret = gnutls_init(&conn->session, flags);
+	if (ret != GNUTLS_E_SUCCESS) {
+		tls_perror("Failed to initialize stream TLS session", ret);
+		goto err;
+	}
+	ret = gnutls_credentials_set(conn->session, GNUTLS_CRD_CERTIFICATE, conn->x509_cred);
+	if (ret != GNUTLS_E_SUCCESS) {
+		tls_perror("Failed to set stream session credentials", ret);
+		goto err;
+	}
+	ret = gnutls_set_default_priority(conn->session);
+	if (ret != GNUTLS_E_SUCCESS) {
+		tls_perror("Failed to set stream TLS priority", ret);
+		goto err;
+	}
+	gnutls_transport_set_ptr(conn->session, conn);
+	gnutls_transport_set_push_function(conn->session, _tls_conn_push_cb);
+	gnutls_transport_set_pull_function(conn->session, _tls_conn_pull_cb);
+	if (is_server) {
+		gnutls_certificate_server_set_request(conn->session, GNUTLS_CERT_REQUIRE);
+		gnutls_certificate_send_x509_rdn_sequence(conn->session, 1);
+	}
+
+	do {
+		ret = gnutls_handshake(conn->session);
+		if (gnutls_error_is_fatal(ret)) {
+			tls_perror("Stream TLS handshake failed", ret);
+			goto err;
+		}
+	} while (ret != GNUTLS_E_SUCCESS);
+	conn->handshake_done = true;
+
+	ret = gnutls_certificate_verify_peers3(conn->session, hostname, &status);
+	if (ret != GNUTLS_E_SUCCESS || status != 0) {
+		pr_err("Stream TLS peer certificate verification failed\n");
+		goto err;
+	}
+
+	return conn;
+err:
+	tls_conn_terminate(conn, true);
+	return NULL;
+}
+

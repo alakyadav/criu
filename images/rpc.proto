@@ -176,6 +176,11 @@ message criu_opts {
 	 * serial. Valid range: 0 through 1024.
 	 */
 	optional uint32			compress_threads	= 79 [default = 1];
+	/*
+	 * Number of parallel TCP data streams for page-server transfers.
+	 * 1 (default) uses the legacy single connection. Valid range: 1..64.
+	 */
+	optional uint32			page_server_streams	= 80 [default = 1];
 /*	optional bool			check_mounts		= 128;	*/
 }
 

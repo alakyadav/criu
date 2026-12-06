@@ -115,6 +115,7 @@ int criu_set_compress_block_size(unsigned int bytes);
  */
 int criu_set_decompress_threads(unsigned int threads);
 int criu_set_compress_threads(unsigned int threads);
+int criu_set_page_server_streams(unsigned int streams);
 void criu_set_auto_dedup(bool auto_dedup);
 void criu_set_stream(bool stream);
 void criu_set_force_irmap(bool force_irmap);
@@ -300,6 +301,7 @@ int criu_local_set_compress_block_size(criu_opts *opts, unsigned int bytes);
 /* Uses the same worker-concurrency values as criu_set_decompress_threads(). */
 int criu_local_set_decompress_threads(criu_opts *opts, unsigned int threads);
 int criu_local_set_compress_threads(criu_opts *opts, unsigned int threads);
+int criu_local_set_page_server_streams(criu_opts *opts, unsigned int streams);
 void criu_local_set_auto_dedup(criu_opts *opts, bool auto_dedup);
 void criu_local_set_stream(criu_opts *opts, bool stream);
 void criu_local_set_force_irmap(criu_opts *opts, bool force_irmap);
