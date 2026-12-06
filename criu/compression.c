@@ -328,6 +328,111 @@ int decompress_block(const char *src, int compressed_size,
 	return 0;
 }
 
+static void xor_diff(char *restrict out, const char *restrict a,
+		     const char *restrict b, size_t len)
+{
+	size_t i = 0;
+
+	for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+		uint64_t wa, wb, wr;
+
+		__builtin_memcpy(&wa, a + i, sizeof(wa));
+		__builtin_memcpy(&wb, b + i, sizeof(wb));
+		wr = wa ^ wb;
+		__builtin_memcpy(out + i, &wr, sizeof(wr));
+	}
+	for (; i < len; i++)
+		out[i] = (char)((unsigned char)a[i] ^ (unsigned char)b[i]);
+}
+
+static void xor_into(char *restrict dst, const char *restrict src, size_t len)
+{
+	size_t i = 0;
+
+	for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+		uint64_t wd, ws;
+
+		__builtin_memcpy(&wd, dst + i, sizeof(wd));
+		__builtin_memcpy(&ws, src + i, sizeof(ws));
+		wd ^= ws;
+		__builtin_memcpy(dst + i, &wd, sizeof(wd));
+	}
+	for (; i < len; i++)
+		dst[i] = (char)((unsigned char)dst[i] ^ (unsigned char)src[i]);
+}
+
+int compress_block_delta(const char *src, const char *parent,
+			 unsigned int n_pages, char *dst,
+			 size_t dst_cap, int acceleration, bool *used_delta)
+{
+	size_t block_bytes;
+	int plain_cs, delta_cs;
+	char *xor_buf = NULL;
+	char *delta_dst = NULL;
+
+	if (!used_delta) {
+		pr_err("compress_block_delta: NULL used_delta pointer\n");
+		return -1;
+	}
+	*used_delta = false;
+
+	if (!parent)
+		return compress_block(src, n_pages, dst, dst_cap, acceleration);
+
+	if (n_pages == 0 || n_pages > MAX_BLOCK_PAGES) {
+		pr_err("compress_block_delta: invalid n_pages %u\n", n_pages);
+		return -1;
+	}
+	if (!src || !dst) {
+		pr_err("compress_block_delta: invalid buffer\n");
+		return -1;
+	}
+
+	plain_cs = compress_block(src, n_pages, dst, dst_cap, acceleration);
+	if (plain_cs <= 0)
+		return plain_cs;
+
+	block_bytes = (size_t)n_pages * PAGE_SIZE;
+	xor_buf = xmalloc(block_bytes);
+	delta_dst = xmalloc(dst_cap);
+	if (!xor_buf || !delta_dst) {
+		xfree(delta_dst);
+		xfree(xor_buf);
+		return plain_cs;
+	}
+
+	xor_diff(xor_buf, src, parent, block_bytes);
+	delta_cs = compress_block(xor_buf, n_pages, delta_dst, dst_cap, acceleration);
+	if (delta_cs >= 0 &&
+	    (delta_cs == 0 || (delta_cs < plain_cs && (size_t)delta_cs <= ((size_t)plain_cs * 7) / 8))) {
+		if (delta_cs > 0)
+			memcpy(dst, delta_dst, (size_t)delta_cs);
+		*used_delta = true;
+		xfree(delta_dst);
+		xfree(xor_buf);
+		return delta_cs;
+	}
+
+	xfree(delta_dst);
+	xfree(xor_buf);
+	return plain_cs;
+}
+
+int decompress_block_delta(const char *src, int compressed_size,
+			   const char *parent, unsigned int n_pages,
+			   char *dst)
+{
+	if (!parent) {
+		pr_err("decompress_block_delta: NULL parent buffer\n");
+		return -1;
+	}
+	if (decompress_block(src, compressed_size, n_pages, dst))
+		return -1;
+
+	xor_into(dst, parent, (size_t)n_pages * PAGE_SIZE);
+	return 0;
+}
+
 /*
  * A decompression batch starts when a pagemap reader hands the pool a list of
  * independent jobs. The pool borrows that list and its buffers; the API caller
@@ -1576,3 +1681,438 @@ int encoded_async_read_batch(int fd, struct page_read_iov *piov,
 	}
 	return ret;
 }
+
+#define PARALLEL_COMPRESS_MIN_BATCH_BYTES      (256UL << 10)
+#define PARALLEL_COMPRESS_MIN_BYTES_PER_THREAD (128UL << 10)
+#define PARALLEL_COMPRESS_MAX_JOB_CHUNK	       8
+
+struct compress_queue {
+	struct compress_job *jobs;
+	size_t nr_jobs;
+	size_t job_chunk;
+	size_t next_job;
+	int failed;
+	int failed_block;
+};
+
+struct compress_worker {
+	pthread_t tid;
+	struct compression_pool *pool;
+	unsigned int index;
+};
+
+struct compression_pool {
+	pthread_mutex_t lock;
+	pthread_cond_t work_ready;
+	pthread_cond_t work_done;
+	struct compress_worker *workers;
+	struct compress_queue queue;
+	unsigned int nr_workers;
+	unsigned int batch_workers;
+	unsigned int pending_batch_workers;
+	unsigned long batch_generation;
+	bool batch_active;
+	bool stop;
+};
+
+static int compress_job_run(struct compress_job *job)
+{
+	size_t block_bytes;
+	unsigned int i;
+
+	if (!job->pages || job->pages > MAX_BLOCK_PAGES || !job->src || !job->dst)
+		return -1;
+
+	block_bytes = (size_t)job->pages * PAGE_SIZE;
+	job->used_delta = false;
+
+	if (job->force_raw) {
+		for (i = 0; i < job->pages; i++) {
+			if (!page_is_all_zero(job->src + (size_t)i * PAGE_SIZE))
+				break;
+		}
+		if (i == job->pages) {
+			job->compressed_size = 0;
+			return 0;
+		}
+		if (job->dst_cap < block_bytes)
+			return -1;
+		memcpy(job->dst, job->src, block_bytes);
+		job->compressed_size = (int)block_bytes;
+		return 0;
+	}
+
+	if (job->parent_src)
+		job->compressed_size = compress_block_delta(job->src, job->parent_src, job->pages,
+							    job->dst, job->dst_cap, job->acceleration,
+							    &job->used_delta);
+	else
+		job->compressed_size = compress_block(job->src, job->pages, job->dst, job->dst_cap, job->acceleration);
+	return job->compressed_size < 0 ? -1 : 0;
+}
+
+static void compress_queue_init(struct compress_queue *queue,
+				struct compress_job *jobs,
+				size_t nr_jobs,
+				unsigned int nr_threads)
+{
+	queue->jobs = jobs;
+	queue->nr_jobs = nr_jobs;
+	queue->job_chunk = nr_jobs / nr_threads / 4;
+	if (!queue->job_chunk)
+		queue->job_chunk = 1;
+	if (queue->job_chunk > PARALLEL_COMPRESS_MAX_JOB_CHUNK)
+		queue->job_chunk = PARALLEL_COMPRESS_MAX_JOB_CHUNK;
+	queue->next_job = 0;
+	queue->failed = 0;
+	queue->failed_block = INT_MAX;
+}
+
+static bool compress_queue_failed(const struct compress_queue *queue)
+{
+	return __atomic_load_n(&queue->failed, __ATOMIC_RELAXED);
+}
+
+static int compress_queue_failed_block(const struct compress_queue *queue)
+{
+	return __atomic_load_n(&queue->failed_block, __ATOMIC_RELAXED);
+}
+
+static bool compress_queue_claim_chunk(struct compress_queue *queue,
+				       size_t *first,
+				       size_t *end)
+{
+	if (compress_queue_failed(queue))
+		return false;
+
+	*first = __atomic_fetch_add(&queue->next_job, queue->job_chunk, __ATOMIC_RELAXED);
+	if (*first >= queue->nr_jobs)
+		return false;
+
+	*end = *first + queue->job_chunk;
+	if (*end > queue->nr_jobs)
+		*end = queue->nr_jobs;
+	return true;
+}
+
+static void compress_queue_record_failure(struct compress_queue *queue, int block_index)
+{
+	int earliest_block = __atomic_load_n(&queue->failed_block, __ATOMIC_RELAXED);
+
+	while (block_index < earliest_block) {
+		if (__atomic_compare_exchange_n(&queue->failed_block, &earliest_block, block_index, false,
+						__ATOMIC_RELAXED, __ATOMIC_RELAXED))
+			break;
+	}
+
+	__atomic_store_n(&queue->failed, 1, __ATOMIC_RELAXED);
+}
+
+static void compress_queue_run(struct compress_queue *queue)
+{
+	size_t first, end;
+
+	while (compress_queue_claim_chunk(queue, &first, &end)) {
+		size_t i;
+
+		for (i = first; i < end; i++) {
+			struct compress_job *job = &queue->jobs[i];
+
+			if (!compress_job_run(job))
+				continue;
+
+			compress_queue_record_failure(queue, job->block_index);
+			break;
+		}
+	}
+}
+
+static int compress_jobs_serial(struct compress_job *jobs, size_t nr_jobs)
+{
+	struct compress_queue queue;
+
+	compress_queue_init(&queue, jobs, nr_jobs, 1);
+	compress_queue_run(&queue);
+	if (!compress_queue_failed(&queue))
+		return 0;
+
+	pr_err("Compression failed at block %d\n", compress_queue_failed_block(&queue));
+	return -1;
+}
+
+static unsigned int compress_batch_threads(size_t nr_jobs,
+					   size_t total_uncompressed,
+					   unsigned int requested_threads)
+{
+	size_t work_limit;
+	unsigned int nr_threads;
+
+	if (requested_threads == 1 || nr_jobs < 2 || total_uncompressed < PARALLEL_COMPRESS_MIN_BATCH_BYTES)
+		return 1;
+
+	nr_threads = decompression_cpu_limit(requested_threads);
+	work_limit = nr_jobs;
+	if (work_limit < nr_threads)
+		nr_threads = (unsigned int)work_limit;
+	work_limit = total_uncompressed / PARALLEL_COMPRESS_MIN_BYTES_PER_THREAD;
+	if (work_limit < nr_threads)
+		nr_threads = (unsigned int)work_limit;
+	if (nr_threads < 2)
+		return 1;
+
+	return nr_threads;
+}
+
+static void *compression_pool_worker(void *arg)
+{
+	struct compress_worker *worker = arg;
+	struct compression_pool *pool = worker->pool;
+	unsigned long seen_generation = 0;
+	int err;
+
+	err = pthread_mutex_lock(&pool->lock);
+	if (err) {
+		pr_err("Unable to lock compression worker pool: %s\n", strerror(err));
+		BUG();
+	}
+
+	for (;;) {
+		struct compress_queue *queue;
+
+		while (!pool->stop) {
+			if (seen_generation != pool->batch_generation && worker->index < pool->batch_workers)
+				break;
+			err = pthread_cond_wait(&pool->work_ready, &pool->lock);
+			if (err) {
+				pr_err("Unable to wait for compression work: %s\n", strerror(err));
+				BUG();
+			}
+		}
+		if (pool->stop)
+			break;
+
+		seen_generation = pool->batch_generation;
+		queue = &pool->queue;
+		pthread_mutex_unlock(&pool->lock);
+
+		compress_queue_run(queue);
+
+		err = pthread_mutex_lock(&pool->lock);
+		if (err) {
+			pr_err("Unable to lock completed compression work: %s\n", strerror(err));
+			BUG();
+		}
+		BUG_ON(!pool->pending_batch_workers);
+		pool->pending_batch_workers--;
+		if (!pool->pending_batch_workers)
+			pthread_cond_signal(&pool->work_done);
+	}
+
+	pthread_mutex_unlock(&pool->lock);
+	return NULL;
+}
+
+static struct compression_pool *compression_pool_create(unsigned int nr_threads, bool *mask_restore_failed)
+{
+	struct compression_pool *pool;
+	pthread_attr_t attr;
+	sigset_t set, old;
+	unsigned int nr_workers, attempt;
+	size_t stack_size = PARALLEL_DECOMPRESS_STACK_SIZE;
+	int err;
+
+	*mask_restore_failed = false;
+	if (nr_threads <= 1)
+		return NULL;
+	nr_workers = nr_threads - 1;
+
+	pool = xzalloc(sizeof(*pool));
+	if (!pool)
+		return NULL;
+	pool->workers = xzalloc((size_t)nr_workers * sizeof(*pool->workers));
+	if (!pool->workers)
+		goto free_pool;
+
+	err = pthread_mutex_init(&pool->lock, NULL);
+	if (err)
+		goto free_workers;
+	err = pthread_cond_init(&pool->work_ready, NULL);
+	if (err)
+		goto destroy_lock;
+	err = pthread_cond_init(&pool->work_done, NULL);
+	if (err)
+		goto destroy_ready;
+
+	err = pthread_attr_init(&attr);
+	if (err)
+		goto destroy_done;
+	if (stack_size < PTHREAD_STACK_MIN)
+		stack_size = PTHREAD_STACK_MIN;
+	err = pthread_attr_setstacksize(&attr, stack_size);
+	if (err)
+		goto destroy_attr;
+
+	decompression_worker_signal_set(&set);
+	err = pthread_sigmask(SIG_BLOCK, &set, &old);
+	if (err)
+		goto destroy_attr;
+
+	for (attempt = 0; attempt < nr_workers; attempt++) {
+		struct compress_worker *worker = &pool->workers[pool->nr_workers];
+
+		worker->pool = pool;
+		worker->index = pool->nr_workers;
+		err = pthread_create(&worker->tid, &attr, compression_pool_worker, worker);
+		if (err) {
+			pr_warn("Unable to start compression worker %u: %s\n", attempt, strerror(err));
+			break;
+		}
+		pool->nr_workers++;
+	}
+
+	err = pthread_sigmask(SIG_SETMASK, &old, NULL);
+	if (err) {
+		pr_err("Unable to restore signal mask after starting compression workers: %s\n", strerror(err));
+		*mask_restore_failed = true;
+	}
+
+destroy_attr:
+	pthread_attr_destroy(&attr);
+
+	if (pool->nr_workers)
+		return pool;
+
+destroy_done:
+	pthread_cond_destroy(&pool->work_done);
+destroy_ready:
+	pthread_cond_destroy(&pool->work_ready);
+destroy_lock:
+	pthread_mutex_destroy(&pool->lock);
+free_workers:
+	xfree(pool->workers);
+free_pool:
+	xfree(pool);
+	return NULL;
+}
+
+void compression_pool_destroy(struct compression_pool *pool)
+{
+	unsigned int w;
+	int err;
+
+	if (!pool)
+		return;
+
+	err = pthread_mutex_lock(&pool->lock);
+	if (err) {
+		pr_err("Unable to lock compression pool for shutdown: %s\n", strerror(err));
+		BUG();
+	}
+	BUG_ON(pool->batch_active || pool->pending_batch_workers);
+	pool->stop = true;
+	pthread_cond_broadcast(&pool->work_ready);
+	pthread_mutex_unlock(&pool->lock);
+
+	for (w = 0; w < pool->nr_workers; w++) {
+		err = pthread_join(pool->workers[w].tid, NULL);
+		if (err) {
+			pr_err("Unable to join compression worker %u: %s\n", w, strerror(err));
+			BUG();
+		}
+	}
+
+	pthread_cond_destroy(&pool->work_done);
+	pthread_cond_destroy(&pool->work_ready);
+	pthread_mutex_destroy(&pool->lock);
+	xfree(pool->workers);
+	xfree(pool);
+}
+
+int compress_jobs_parallel_pool(struct compression_pool **poolp,
+				struct compress_job *jobs,
+				size_t nr_jobs,
+				size_t total_uncompressed,
+				unsigned int requested_threads)
+{
+	struct compression_pool *pool;
+	unsigned int active_threads, useful_threads;
+	bool mask_restore_failed = false;
+	int failed_block = INT_MAX;
+	bool failed;
+	int err;
+
+	if (!nr_jobs)
+		return 0;
+	if (!jobs || !poolp)
+		return -1;
+
+	useful_threads = compress_batch_threads(nr_jobs, total_uncompressed, requested_threads);
+	if (useful_threads < 2)
+		return compress_jobs_serial(jobs, nr_jobs);
+
+	pool = *poolp;
+	if (!pool || pool->nr_workers + 1 < useful_threads) {
+		struct compression_pool *new_pool = compression_pool_create(useful_threads, &mask_restore_failed);
+
+		if (mask_restore_failed) {
+			compression_pool_destroy(new_pool);
+			return -1;
+		}
+		if (new_pool) {
+			compression_pool_destroy(pool);
+			pool = new_pool;
+			*poolp = pool;
+		}
+	}
+
+	if (!pool)
+		return compress_jobs_serial(jobs, nr_jobs);
+
+	active_threads = min(useful_threads, pool->nr_workers + 1);
+	if (active_threads < 2)
+		return compress_jobs_serial(jobs, nr_jobs);
+
+	err = pthread_mutex_lock(&pool->lock);
+	if (err) {
+		pr_err("Unable to lock compression pool for dispatch: %s\n", strerror(err));
+		BUG();
+	}
+	BUG_ON(pool->batch_active || pool->pending_batch_workers);
+	compress_queue_init(&pool->queue, jobs, nr_jobs, active_threads);
+	pool->batch_active = true;
+	pool->batch_workers = active_threads - 1;
+	pool->pending_batch_workers = pool->batch_workers;
+	pool->batch_generation++;
+	pthread_cond_broadcast(&pool->work_ready);
+	pthread_mutex_unlock(&pool->lock);
+
+	compress_queue_run(&pool->queue);
+
+	err = pthread_mutex_lock(&pool->lock);
+	if (err) {
+		pr_err("Unable to lock compression pool for completion: %s\n", strerror(err));
+		BUG();
+	}
+	while (pool->pending_batch_workers) {
+		err = pthread_cond_wait(&pool->work_done, &pool->lock);
+		if (err) {
+			pr_err("Unable to wait for compression completion: %s\n", strerror(err));
+			BUG();
+		}
+	}
+	failed = compress_queue_failed(&pool->queue);
+	failed_block = compress_queue_failed_block(&pool->queue);
+	pool->queue.jobs = NULL;
+	pool->queue.nr_jobs = 0;
+	pool->batch_active = false;
+	pool->batch_workers = 0;
+	pthread_mutex_unlock(&pool->lock);
+
+	if (failed) {
+		pr_err("Compression failed at block %d\n", failed_block);
+		return -1;
+	}
+
+	return 0;
+}
+

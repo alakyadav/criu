@@ -111,6 +111,25 @@ struct decompression_pool;
 typedef void (*decompression_caller_work_fn)(void *arg);
 
 /*
+ * One block that can be compressed independently during dump/pre-dump.
+ * Jobs passed together must write to disjoint destination buffers.
+ */
+struct compress_job {
+	const char *src;
+	const char *parent_src;
+	char *dst;
+	size_t dst_cap;
+	unsigned int pages;
+	int acceleration;
+	bool force_raw;
+	bool used_delta;
+	int block_index;
+	int compressed_size;
+};
+
+struct compression_pool;
+
+/*
  * Restore-wide limits live in the shared restore mapping. All task restore
  * processes and asyncd workers inherit the same object, bounding active
  * compressed-page workers and large encoded working sets across siblings.
@@ -175,6 +194,14 @@ int compress_block(const char *src, unsigned int n_pages, char *dst,
  */
 int decompress_block(const char *src, int compressed_size,
 		     unsigned int n_pages, char *dst);
+
+int compress_block_delta(const char *src, const char *parent,
+			 unsigned int n_pages, char *dst,
+			 size_t dst_cap, int acceleration, bool *used_delta);
+
+int decompress_block_delta(const char *src, int compressed_size,
+			   const char *parent, unsigned int n_pages,
+			   char *dst);
 
 /*
  * Reuse worker threads through @pool across related batches. A later wider
@@ -247,6 +274,13 @@ int encoded_async_read_batch(int fd, struct page_read_iov *piov,
 			     struct encoded_read_ctx *ctx,
 			     const struct page_read *pr);
 
+int compress_jobs_parallel_pool(struct compression_pool **pool,
+				struct compress_job *jobs,
+				size_t nr_jobs,
+				size_t total_uncompressed,
+				unsigned int requested_threads);
+void compression_pool_destroy(struct compression_pool *pool);
+
 #else /* !CONFIG_LZ4 */
 
 static inline int compress_block(const char *src, unsigned int n_pages,
@@ -255,8 +289,37 @@ static inline int compress_block(const char *src, unsigned int n_pages,
 	return -1;
 }
 
+static inline int compress_jobs_parallel_pool(
+	struct compression_pool **pool, struct compress_job *jobs,
+	size_t nr_jobs, size_t total_uncompressed,
+	unsigned int requested_threads)
+{
+	return -1;
+}
+
+static inline void compression_pool_destroy(struct compression_pool *pool)
+{
+}
+
 static inline int decompress_block(const char *src, int comp_sz,
 				   unsigned int n_pages, char *dst)
+{
+	return -1;
+}
+
+static inline int compress_block_delta(const char *src, const char *parent,
+				       unsigned int n_pages, char *dst,
+				       size_t dst_cap, int acceleration,
+				       bool *used_delta)
+{
+	if (used_delta)
+		*used_delta = false;
+	return -1;
+}
+
+static inline int decompress_block_delta(const char *src, int compressed_size,
+					 const char *parent, unsigned int n_pages,
+					 char *dst)
 {
 	return -1;
 }

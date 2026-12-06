@@ -914,6 +914,27 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 		opts.decompress_threads = req->decompress_threads;
 	}
 
+	if (req->has_compress_threads) {
+		if (req->compress_threads > 1024) {
+			pr_err("Invalid compress_threads value %u (must be 0..1024)\n",
+			       req->compress_threads);
+			goto err;
+		}
+		opts.compress_threads = req->compress_threads;
+	}
+
+	if (req->has_page_server_streams) {
+		if (req->page_server_streams < 1 || req->page_server_streams > 64) {
+			pr_err("Invalid page_server_streams value %u (must be 1..64)\n",
+			       req->page_server_streams);
+			goto err;
+		}
+		opts.page_server_streams = req->page_server_streams;
+	}
+
+	if (req->has_compress_delta)
+		opts.compress_delta = req->compress_delta;
+
 	if (check_options())
 		goto err;
 

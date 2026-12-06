@@ -267,6 +267,27 @@ struct cr_options {
 	 */
 	unsigned int decompress_threads;
 
+	/*
+	 * Worker concurrency for LZ4 encoding during dump/pre-dump, including
+	 * the calling thread. 0 selects automatic concurrency (available CPUs);
+	 * 1, the default, keeps LZ4 encoding serial; values above 1 cap
+	 * concurrency.
+	 */
+	unsigned int compress_threads;
+
+	/*
+	 * Number of parallel TCP data connections for page-server transfers.
+	 * 1 (default) uses the single control/data socket; 2..64 open
+	 * additional data streams to the same port with ordered reassembly.
+	 */
+	unsigned int page_server_streams;
+
+	/*
+	 * Enable parent-relative XOR + LZ4 delta compression for incremental
+	 * dumps/pre-dumps when a parent snapshot exists.
+	 */
+	bool compress_delta;
+
 	/* This stores which method to use for file validation. */
 	int file_validation_method;
 

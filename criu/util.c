@@ -1239,7 +1239,7 @@ int setup_tcp_server(char *type, char *addr, unsigned short *port)
 		goto out;
 	}
 
-	if (listen(sk, 1)) {
+	if (listen(sk, 64)) {
 		pr_perror("Can't listen on %s server socket", type);
 		goto out;
 	}
@@ -1266,7 +1266,7 @@ out:
 	return -1;
 }
 
-int run_tcp_server(bool daemon_mode, int *ask, int cfd, int sk)
+int run_tcp_server_keep_listen(bool daemon_mode, int *ask, int cfd, int sk)
 {
 	int ret;
 	struct sockaddr_storage caddr;
@@ -1294,7 +1294,7 @@ int run_tcp_server(bool daemon_mode, int *ask, int cfd, int sk)
 	}
 
 	if (status_ready())
-		return -1;
+		goto err;
 
 	if (sk >= 0) {
 		char port[6];
@@ -1308,16 +1308,26 @@ int run_tcp_server(bool daemon_mode, int *ask, int cfd, int sk)
 				  NI_NUMERICHOST | NI_NUMERICSERV);
 		if (ret) {
 			pr_err("Failed converting address: %s\n", gai_strerror(ret));
+			close_safe(ask);
 			goto err;
 		}
 		pr_info("Accepted connection from %s:%s\n", address, port);
-		close(sk);
 	}
 
 	return 0;
 err:
 	close_safe(&sk);
 	return -1;
+}
+
+int run_tcp_server(bool daemon_mode, int *ask, int cfd, int sk)
+{
+	int ret = run_tcp_server_keep_listen(daemon_mode, ask, cfd, sk);
+
+	if (ret == 0 && sk >= 0)
+		close(sk);
+
+	return ret;
 }
 
 int setup_tcp_client(char *hostname)

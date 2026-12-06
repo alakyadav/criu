@@ -517,6 +517,47 @@ int criu_set_decompress_threads(unsigned int threads)
 	return criu_local_set_decompress_threads(global_opts, threads);
 }
 
+int criu_local_set_compress_threads(criu_opts *opts, unsigned int threads)
+{
+	if (threads > CRIU_DECOMPRESS_MAX_THREADS)
+		return -EINVAL;
+
+	opts->rpc->has_compress_threads = true;
+	opts->rpc->compress_threads = threads;
+	return 0;
+}
+
+int criu_set_compress_threads(unsigned int threads)
+{
+	return criu_local_set_compress_threads(global_opts, threads);
+}
+
+int criu_local_set_page_server_streams(criu_opts *opts, unsigned int streams)
+{
+	if (streams < 1 || streams > 64)
+		return -EINVAL;
+
+	opts->rpc->has_page_server_streams = true;
+	opts->rpc->page_server_streams = streams;
+	return 0;
+}
+
+int criu_set_page_server_streams(unsigned int streams)
+{
+	return criu_local_set_page_server_streams(global_opts, streams);
+}
+
+void criu_local_set_compress_delta(criu_opts *opts, bool compress_delta)
+{
+	opts->rpc->has_compress_delta = true;
+	opts->rpc->compress_delta = compress_delta;
+}
+
+void criu_set_compress_delta(bool compress_delta)
+{
+	criu_local_set_compress_delta(global_opts, compress_delta);
+}
+
 void criu_local_set_auto_dedup(criu_opts *opts, bool auto_dedup)
 {
 	opts->rpc->has_auto_dedup = true;

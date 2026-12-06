@@ -170,6 +170,22 @@ message criu_opts {
 	/* Plugin-owned namespaced options in PLUGIN.NAME[=VALUE] form. */
 	repeated string			plugin_options		= 77;
 	optional bool			stream			= 78;
+	/*
+	 * Worker concurrency for LZ4 encoding during dump/pre-dump.
+	 * 0 selects automatic concurrency; 1, the default, keeps encoding
+	 * serial. Valid range: 0 through 1024.
+	 */
+	optional uint32			compress_threads	= 79 [default = 1];
+	/*
+	 * Number of parallel TCP data streams for page-server transfers.
+	 * 1 (default) uses the legacy single connection. Valid range: 1..64.
+	 */
+	optional uint32			page_server_streams	= 80 [default = 1];
+	/*
+	 * Enable parent-relative XOR + LZ4 delta compression for incremental
+	 * dumps/pre-dumps. Implies block compression.
+	 */
+	optional bool			compress_delta		= 81;
 /*	optional bool			check_mounts		= 128;	*/
 }
 

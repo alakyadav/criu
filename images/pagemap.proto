@@ -49,4 +49,10 @@ message pagemap_blocks {
 	 * Number of memory pages in each compressed block (block granularity).
 	 */
 	required uint32 pages_per_block = 3;
+	/*
+	 * Optional bitset marking blocks that store an XOR-delta against the
+	 * parent snapshot's pages at the same vaddr (bit i is byte i/8, bit
+	 * i%8). When absent or bit i is 0, block i is a standalone block.
+	 */
+	optional bytes delta_bitmap = 4;
 }

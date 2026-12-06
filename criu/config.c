@@ -454,6 +454,8 @@ int init_opts(void)
 	opts.network_lock_method = NETWORK_LOCK_DEFAULT;
 	opts.ghost_fiemap = FIEMAP_DEFAULT;
 	opts.decompress_threads = 1;
+	opts.compress_threads = 1;
+	opts.page_server_streams = 1;
 
 	if (cr_plugin_options_init())
 		return -1;
@@ -786,6 +788,9 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		{ "compress-block", required_argument, 0, 1103 },
 		{ "decompress-threads", required_argument, 0, 1104 },
 		{ "plugin-option", required_argument, 0, 1105 },
+		{ "compress-threads", required_argument, 0, 1106 },
+		{ "page-server-streams", required_argument, 0, 1107 },
+		{ "compress-delta", no_argument, 0, 1108 },
 		{},
 	};
 
@@ -943,6 +948,39 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		case 1105:
 			if (cr_plugin_option_add_arg(optarg))
 				return 1;
+			break;
+		case 1106: {
+			char *endptr;
+			long n;
+
+			errno = 0;
+			n = strtol(optarg, &endptr, 10);
+			if (errno == ERANGE || endptr == optarg || *endptr != '\0' ||
+			    n < 0 || n > 1024) {
+				pr_err("Invalid --compress-threads value '%s' (must be 0..1024)\n",
+				       optarg);
+				return 1;
+			}
+			opts.compress_threads = (unsigned int)n;
+			break;
+		}
+		case 1107: {
+			char *endptr;
+			long n;
+
+			errno = 0;
+			n = strtol(optarg, &endptr, 10);
+			if (errno == ERANGE || endptr == optarg || *endptr != '\0' ||
+			    n < 1 || n > 64) {
+				pr_err("Invalid --page-server-streams value '%s' (must be 1..64)\n",
+				       optarg);
+				return 1;
+			}
+			opts.page_server_streams = (unsigned int)n;
+			break;
+		}
+		case 1108:
+			opts.compress_delta = true;
 			break;
 		case 1043: {
 			int fd;
@@ -1246,7 +1284,8 @@ int check_options(void)
 	 * before --compress-block is not mistaken for a conflict with an
 	 * implicit --compress.
 	 */
-	if (opts.compress_acceleration && opts.compress_mode == COMPRESS_OFF)
+	if ((opts.compress_acceleration || opts.compress_delta) &&
+	    opts.compress_mode == COMPRESS_OFF)
 		opts.compress_mode = COMPRESS_BLOCK;
 
 	/*
@@ -1259,23 +1298,31 @@ int check_options(void)
 		return 1;
 	}
 
+	if (opts.compress_delta) {
+		if (opts.auto_dedup) {
+			pr_err("--compress-delta cannot be used with --auto-dedup (parent pages are required for XOR reconstruction)\n");
+			return 1;
+		}
+		if (opts.stream) {
+			pr_err("--compress-delta is not supported with --stream\n");
+			return 1;
+		}
+	}
+
 	if (opts.compress_mode) {
 #ifndef CONFIG_LZ4
 		pr_err("Memory page compression requires CRIU built with LZ4 support (CONFIG_LZ4)\n");
 		return 1;
 #else
 		/*
-		 * The page-server protocol sends a stored byte count followed by
-		 * that many bytes of data for each page. Zero pages have a count
-		 * of zero and no data. There is no field describing multi-page
-		 * blocks (see: page_server_add_compressed()).
-		 * The streaming restore reader also assumes one block_sizes entry
-		 * per page and does not support decoding multi-page blocks
+		 * The streaming restore reader assumes one block_sizes entry per
+		 * page and does not support decoding multi-page blocks
 		 * (see: maybe_read_page_img_streamer_compressed()).
-		 * Keep these paths page-sized.
+		 * Keep --stream page-sized; local dump and --page-server dump
+		 * both support multi-page blocks.
 		 */
 		if (opts.compress_block_size == 0) {
-			if (opts.use_page_server || opts.addr || opts.stream)
+			if (opts.stream)
 				opts.compress_block_size = PAGE_SIZE;
 			else
 				opts.compress_block_size = DEFAULT_BLOCK_SIZE;
@@ -1292,20 +1339,19 @@ int check_options(void)
 	}
 
 	/*
-	 * Block compression with block size > PAGE_SIZE is currently only implemented
-	 * for the local dump and restore paths. The page-server
-	 * and image-streamer wire formats require page-sized blocks; combining them with
-	 * multi-page blocks would produce an image the receiver cannot read.
-	 * Reject the combination early.
+	 * Multi-page block compression is supported for local dump/restore and
+	 * dump/pre-dump to page-server (via PS_IOV_ADD_F_COMPRESSED_BLOCK).
+	 * Image-streamer and remote lazy-pages restore remain page-sized.
 	 */
 	if (opts.compress_mode == COMPRESS_BLOCK && opts.compress_block_size > PAGE_SIZE) {
-		if (opts.use_page_server || opts.addr) {
-			pr_err("Multi-page --compress-block is not supported with --page-server (use block size %lu)\n",
+		if (opts.stream) {
+			pr_err("Multi-page --compress-block is not supported with --stream (use block size %lu)\n",
 			       (unsigned long)PAGE_SIZE);
 			return 1;
 		}
-		if (opts.stream) {
-			pr_err("Multi-page --compress-block is not supported with --stream (use block size %lu)\n",
+		if ((opts.use_page_server || opts.addr) &&
+		    opts.mode != CR_DUMP && opts.mode != CR_PRE_DUMP) {
+			pr_err("Multi-page --compress-block is not supported with remote restore/lazy-pages (use block size %lu)\n",
 			       (unsigned long)PAGE_SIZE);
 			return 1;
 		}
@@ -1341,6 +1387,17 @@ int check_options(void)
 		if (opts.ps_socket <= STDERR_FILENO && opts.daemon_mode) {
 			pr_err("Standard file descriptors will be closed"
 			       " in daemon mode\n");
+			return 1;
+		}
+	}
+
+	if (opts.page_server_streams > 1) {
+		if (opts.ps_socket != -1) {
+			pr_err("--page-server-streams > 1 cannot be used with --ps-socket\n");
+			return 1;
+		}
+		if (opts.lazy_pages || opts.mode == CR_LAZY_PAGES) {
+			pr_err("--page-server-streams > 1 is not supported with lazy-pages\n");
 			return 1;
 		}
 	}
