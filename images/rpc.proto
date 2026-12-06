@@ -181,6 +181,11 @@ message criu_opts {
 	 * 1 (default) uses the legacy single connection. Valid range: 1..64.
 	 */
 	optional uint32			page_server_streams	= 80 [default = 1];
+	/*
+	 * Enable parent-relative XOR + LZ4 delta compression for incremental
+	 * dumps/pre-dumps. Implies block compression.
+	 */
+	optional bool			compress_delta		= 81;
 /*	optional bool			check_mounts		= 128;	*/
 }
 

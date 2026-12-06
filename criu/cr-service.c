@@ -932,6 +932,9 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 		opts.page_server_streams = req->page_server_streams;
 	}
 
+	if (req->has_compress_delta)
+		opts.compress_delta = req->compress_delta;
+
 	if (check_options())
 		goto err;
 

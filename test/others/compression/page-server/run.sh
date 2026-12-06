@@ -169,4 +169,9 @@ PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
 PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
 	python3 ./verify_multistream.py "${CRIU}" $((PORT + 4)) "${BASE_DIR}/test/pki"
 
+check_rejected compress-delta --compress-delta
+
+PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
+	python3 ./verify_delta_xfer.py "${CRIU}" $((PORT + 7))
+
 echo "Test PASSED"

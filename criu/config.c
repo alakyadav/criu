@@ -790,6 +790,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		{ "plugin-option", required_argument, 0, 1105 },
 		{ "compress-threads", required_argument, 0, 1106 },
 		{ "page-server-streams", required_argument, 0, 1107 },
+		{ "compress-delta", no_argument, 0, 1108 },
 		{},
 	};
 
@@ -978,6 +979,9 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 			opts.page_server_streams = (unsigned int)n;
 			break;
 		}
+		case 1108:
+			opts.compress_delta = true;
+			break;
 		case 1043: {
 			int fd;
 
@@ -1280,7 +1284,8 @@ int check_options(void)
 	 * before --compress-block is not mistaken for a conflict with an
 	 * implicit --compress.
 	 */
-	if (opts.compress_acceleration && opts.compress_mode == COMPRESS_OFF)
+	if ((opts.compress_acceleration || opts.compress_delta) &&
+	    opts.compress_mode == COMPRESS_OFF)
 		opts.compress_mode = COMPRESS_BLOCK;
 
 	/*
@@ -1291,6 +1296,17 @@ int check_options(void)
 	if (opts.mode == CR_PAGE_SERVER && opts.compress_mode != COMPRESS_OFF) {
 		pr_err("Memory page compression options apply to the dump client, not the page server\n");
 		return 1;
+	}
+
+	if (opts.compress_delta) {
+		if (opts.auto_dedup) {
+			pr_err("--compress-delta cannot be used with --auto-dedup (parent pages are required for XOR reconstruction)\n");
+			return 1;
+		}
+		if (opts.stream) {
+			pr_err("--compress-delta is not supported with --stream\n");
+			return 1;
+		}
 	}
 
 	if (opts.compress_mode) {

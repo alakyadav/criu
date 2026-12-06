@@ -282,6 +282,12 @@ struct cr_options {
 	 */
 	unsigned int page_server_streams;
 
+	/*
+	 * Enable parent-relative XOR + LZ4 delta compression for incremental
+	 * dumps/pre-dumps when a parent snapshot exists.
+	 */
+	bool compress_delta;
+
 	/* This stores which method to use for file validation. */
 	int file_validation_method;
 

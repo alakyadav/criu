@@ -1,6 +1,7 @@
 #ifndef __CR_PAGEMAP_BLOCK_H__
 #define __CR_PAGEMAP_BLOCK_H__
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -26,10 +27,31 @@ enum restore_vma_io_storage {
  */
 struct page_block_layout {
 	uint32_t *sizes;          /* Payload byte size per block in the image */
+	uint8_t *delta_bitmap;    /* Optional bitset of XOR-delta encoded blocks */
+	size_t delta_bitmap_len;  /* Length of delta_bitmap in bytes */
 	size_t nr_blocks;         /* Total number of compressed blocks */
 	uint64_t total_bytes;     /* Sum of all block payload sizes */
 	uint32_t pages_per_block; /* Granularity: virtual pages per block (1 for page-sized blocks) */
 };
+
+static inline size_t block_delta_bitmap_bytes(size_t nr_blocks)
+{
+	return (nr_blocks + 7) / 8;
+}
+
+static inline bool block_delta_test(const uint8_t *bitmap, size_t len, size_t idx)
+{
+	size_t byte_idx = idx / 8;
+
+	if (!bitmap || byte_idx >= len)
+		return false;
+	return !!(bitmap[byte_idx] & (1U << (idx % 8)));
+}
+
+static inline void block_delta_set(uint8_t *bitmap, size_t idx)
+{
+	bitmap[idx / 8] |= (uint8_t)(1U << (idx % 8));
+}
 
 /*
  * Helper to round a page count down to the nearest multiple of the block granularity.

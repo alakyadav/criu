@@ -1230,9 +1230,16 @@ static bool block_cache_hit(struct page_read *pr, unsigned long vaddr,
 	       pr->blk.cache_vaddr == vaddr;
 }
 
+static inline bool pagemap_block_is_delta(const PagemapEntry *pe, size_t idx)
+{
+	return pe && pe->blocks && pe->blocks->has_delta_bitmap &&
+	       block_delta_test(pe->blocks->delta_bitmap.data,
+				pe->blocks->delta_bitmap.len, idx);
+}
+
 static int block_cache_load(struct page_read *pr, int fd, char *compressed_buf,
 			    unsigned long vaddr, size_t idx, uint32_t cs,
-			    unsigned int pages, size_t bytes)
+			    unsigned int pages, size_t bytes, bool is_delta)
 {
 	char *cache;
 	size_t old_size = pr->blk.cache_size;
@@ -1247,13 +1254,31 @@ static int block_cache_load(struct page_read *pr, int fd, char *compressed_buf,
 		pr->blk.cache_buf = cache;
 	}
 
-	if (pread_full(fd, compressed_buf, cs, pr->pi_off))
+	if (cs > 0 && pread_full(fd, compressed_buf, cs, pr->pi_off))
 		return -1;
 
-	if (decompress_block(compressed_buf, cs, pages, pr->blk.cache_buf)) {
-		pr_err("Block decompression failed (idx=%zu cs=%u block=%u)\n",
-		       idx, cs, pages);
-		return -1;
+	if (is_delta) {
+		char *parent_buf = xmalloc(bytes);
+
+		if (!parent_buf)
+			return -1;
+		if (read_parent_page(pr, vaddr, pages, parent_buf, PR_ASAP) < 0) {
+			xfree(parent_buf);
+			return -1;
+		}
+		if (decompress_block_delta(cs ? compressed_buf : NULL, cs, parent_buf, pages, pr->blk.cache_buf)) {
+			pr_err("Delta block decompression failed (idx=%zu cs=%u block=%u)\n",
+			       idx, cs, pages);
+			xfree(parent_buf);
+			return -1;
+		}
+		xfree(parent_buf);
+	} else {
+		if (decompress_block(compressed_buf, cs, pages, pr->blk.cache_buf)) {
+			pr_err("Block decompression failed (idx=%zu cs=%u block=%u)\n",
+			       idx, cs, pages);
+			return -1;
+		}
 	}
 
 	pr->blk.cache_vaddr = vaddr;
@@ -1277,8 +1302,10 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 {
 	unsigned long pages_done = 0;
 	size_t scratch_cap = 0;
+	size_t parent_cap = 0;
 	int rc = -1;
 	char *scratch = NULL;
+	char *parent_buf = NULL;
 
 	while (pages_done < nr) {
 		size_t idx = pr->blk.block_idx;
@@ -1290,6 +1317,7 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 		unsigned int take;
 		size_t out_bytes;
 		unsigned long block_vaddr;
+		bool is_delta;
 
 		if (!pr->pe->blocks || idx >= pr->pe->blocks->n_block_sizes) {
 			pr_err("block read: index %zu >= n_compressed %zu\n",
@@ -1300,6 +1328,7 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 		cs = pr->pe->blocks->block_sizes[idx];
 		this_block = current_block_pages(pr);
 		this_bytes = (size_t)this_block * PAGE_SIZE;
+		is_delta = pagemap_block_is_delta(pr->pe, idx);
 
 		if ((size_t)cs > this_bytes) {
 			pr_err("Invalid block compressed size %u (block=%u idx=%zu)\n",
@@ -1315,7 +1344,55 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 		block_vaddr = vaddr + pages_done * PAGE_SIZE -
 				 (unsigned long)off * PAGE_SIZE;
 
-		if (cs == 0) {
+		if (is_delta) {
+			if (off == 0 && take == this_block) {
+				if (cs > 0) {
+					if (scratch_cap < cs) {
+						char *new_scratch = xrealloc(scratch, cs);
+
+						if (!new_scratch)
+							goto out;
+						scratch = new_scratch;
+						scratch_cap = cs;
+					}
+					if (pread_full(fd, scratch, cs, pr->pi_off))
+						goto out;
+				}
+				if (parent_cap < this_bytes) {
+					char *new_parent = xrealloc(parent_buf, this_bytes);
+
+					if (!new_parent)
+						goto out;
+					parent_buf = new_parent;
+					parent_cap = this_bytes;
+				}
+				if (read_parent_page(pr, block_vaddr, this_block, parent_buf, PR_ASAP) < 0)
+					goto out;
+				if (decompress_block_delta(cs ? scratch : NULL, cs, parent_buf, this_block,
+							   (char *)buf + pages_done * PAGE_SIZE)) {
+					pr_err("Delta block decompression failed (idx=%zu cs=%u block=%u)\n",
+					       idx, cs, this_block);
+					goto out;
+				}
+			} else {
+				if (!block_cache_hit(pr, block_vaddr, this_bytes)) {
+					if (cs > 0 && scratch_cap < cs) {
+						char *new_scratch = xrealloc(scratch, cs);
+
+						if (!new_scratch)
+							goto out;
+						scratch = new_scratch;
+						scratch_cap = cs;
+					}
+					if (block_cache_load(pr, fd, scratch, block_vaddr, idx,
+							     cs, this_block, this_bytes, true))
+						goto out;
+				}
+				memcpy((char *)buf + pages_done * PAGE_SIZE,
+				       pr->blk.cache_buf + (size_t)off * PAGE_SIZE,
+				       out_bytes);
+			}
+		} else if (cs == 0) {
 			memset((char *)buf + pages_done * PAGE_SIZE, 0, out_bytes);
 		} else if ((size_t)cs == this_bytes) {
 			/* Stored raw: pread directly the requested slice. */
@@ -1360,7 +1437,7 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 					scratch_cap = cs;
 				}
 				if (block_cache_load(pr, fd, scratch, block_vaddr, idx,
-						     cs, this_block, this_bytes))
+						     cs, this_block, this_bytes, false))
 					goto out;
 			}
 			memcpy((char *)buf + pages_done * PAGE_SIZE,
@@ -1380,6 +1457,7 @@ static int read_compressed_pages(struct page_read *pr, int fd,
 
 	rc = 0;
 out:
+	xfree(parent_buf);
 	xfree(scratch);
 	return rc;
 }
@@ -1423,12 +1501,15 @@ static int maybe_read_page_local_compressed(struct page_read *pr, unsigned long 
 	 * Block mode async requires the request to align to block
 	 * boundaries (start at offset 0 in a block; finish on a block
 	 * boundary or at the entry's end). Mid-block async requests
-	 * fall through to the sync path.
+	 * and XOR-delta entries fall through to the sync path.
 	 */
 	if ((flags & (PR_ASYNC | PR_ASAP)) == PR_ASYNC) {
 		uint64_t pages_consumed = (uint64_t)pr->blk.block_idx * block_pages;
 		uint64_t end_page = pages_consumed + nr;
-		bool can_async = (pr->blk.block_offset == 0) &&
+		bool has_delta = pr->pe->blocks->has_delta_bitmap &&
+				 pr->pe->blocks->delta_bitmap.len > 0;
+		bool can_async = !has_delta &&
+				 (pr->blk.block_offset == 0) &&
 				 (nr % block_pages == 0 ||
 				  end_page == pr->pe->nr_pages);
 
@@ -1439,7 +1520,7 @@ static int maybe_read_page_local_compressed(struct page_read *pr, unsigned long 
 			skip_compressed_offsets(pr, nr);
 			return 0;
 		}
-		/* Mid-block or unaligned: fall back to sync. */
+		/* Mid-block, unaligned, or delta-encoded: fall back to sync. */
 	}
 
 	fd = img_raw_fd(pr->pi);
@@ -1547,6 +1628,10 @@ static int maybe_read_page_img_streamer_compressed(struct page_read *pr, unsigne
 
 	if (pr->pe->blocks->pages_per_block > 1) {
 		pr_err("Streaming restore does not support multi-page block compression\n");
+		return -1;
+	}
+	if (pr->pe->blocks->has_delta_bitmap && pr->pe->blocks->delta_bitmap.len > 0) {
+		pr_err("Streaming restore does not support XOR-delta compressed blocks\n");
 		return -1;
 	}
 
@@ -2170,6 +2255,28 @@ static int validate_compressed_pagemap_entry(PagemapEntry *pe)
 		return -1;
 	}
 
+	if (pe->blocks->has_delta_bitmap) {
+		size_t expected_len = block_delta_bitmap_bytes(pe->blocks->n_block_sizes);
+		unsigned int rem = pe->blocks->n_block_sizes % 8;
+
+		if (pe->blocks->delta_bitmap.len != expected_len) {
+			pr_err("Compressed pagemap entry %#" PRIx64
+			       " has delta_bitmap length %zu, expected %zu\n",
+			       pe->vaddr, pe->blocks->delta_bitmap.len, expected_len);
+			return -1;
+		}
+		if (rem && expected_len > 0) {
+			uint8_t mask = (uint8_t)((1U << rem) - 1);
+
+			if (pe->blocks->delta_bitmap.data[expected_len - 1] & ~mask) {
+				pr_err("Compressed pagemap entry %#" PRIx64
+				       " has non-zero padding bits in delta_bitmap\n",
+				       pe->vaddr);
+				return -1;
+			}
+		}
+	}
+
 	return 0;
 }
 
@@ -2265,6 +2372,21 @@ static bool page_read_has_compressed_entries(struct page_read *pr)
 
 	for (i = 0; i < pr->nr_pmes; i++) {
 		if (pagemap_entry_has_compressed(pr->pmes[i]))
+			return true;
+	}
+
+	return false;
+}
+
+static bool page_read_has_delta_entries(struct page_read *pr)
+{
+	int i;
+
+	for (i = 0; i < pr->nr_pmes; i++) {
+		PagemapEntry *pe = pr->pmes[i];
+
+		if (pagemap_present(pe) && pe->blocks &&
+		    pe->blocks->has_delta_bitmap && pe->blocks->delta_bitmap.len > 0)
 			return true;
 	}
 
@@ -2698,6 +2820,15 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	if (init_pagemaps(pr)) {
 		close_page_read(pr);
 		return -1;
+	}
+
+	if (page_read_has_delta_entries(pr)) {
+		if (!pr->parent) {
+			pr_err("Delta-compressed pagemap requires parent snapshot\n");
+			close_page_read(pr);
+			return -1;
+		}
+		page_read_disable_dedup(pr->parent);
 	}
 
 	{

@@ -547,6 +547,17 @@ int criu_set_page_server_streams(unsigned int streams)
 	return criu_local_set_page_server_streams(global_opts, streams);
 }
 
+void criu_local_set_compress_delta(criu_opts *opts, bool compress_delta)
+{
+	opts->rpc->has_compress_delta = true;
+	opts->rpc->compress_delta = compress_delta;
+}
+
+void criu_set_compress_delta(bool compress_delta)
+{
+	criu_local_set_compress_delta(global_opts, compress_delta);
+}
+
 void criu_local_set_auto_dedup(criu_opts *opts, bool auto_dedup)
 {
 	opts->rpc->has_auto_dedup = true;

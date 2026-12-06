@@ -775,6 +775,130 @@ static void test_parallel_compression(void)
 	free(src);
 }
 
+static void test_xor_delta_compression(void)
+{
+	const unsigned int n_pages = 16;
+	const size_t block_bytes = (size_t)n_pages * PAGE_SIZE;
+	const size_t dst_cap = BLOCK_COMPRESSED_SIZE_BOUND(n_pages);
+	char *parent = malloc(block_bytes);
+	char *child = malloc(block_bytes);
+	char *dst = malloc(dst_cap);
+	char *dec = malloc(block_bytes);
+	struct compression_pool *pool = NULL;
+	struct compress_job jobs[4];
+	char *batch_parent = NULL, *batch_child = NULL, *batch_dst = NULL;
+	uint32_t state = 0x51a7f00dU;
+	bool used_delta = false;
+	int plain_cs, delta_cs;
+	size_t i;
+
+	assert(parent && child && dst && dec);
+
+	/* Fill parent with incompressible high-entropy PRNG data. */
+	for (i = 0; i < block_bytes; i++) {
+		state ^= state << 13;
+		state ^= state >> 17;
+		state ^= state << 5;
+		parent[i] = (char)(state >> 24);
+	}
+
+	/* Case 1: 16 bytes mutated in a 64 KiB high-entropy block. */
+	memcpy(child, parent, block_bytes);
+	for (i = 0; i < 16; i++)
+		child[12345 + i] ^= (char)(0xa5 + i);
+
+	plain_cs = compress_block(child, n_pages, dst, dst_cap, 1);
+	assert((size_t)plain_cs == block_bytes);
+
+	delta_cs = compress_block_delta(child, parent, n_pages, dst, dst_cap, 1, &used_delta);
+	assert(used_delta);
+	assert(delta_cs > 0 && delta_cs < 1024);
+	assert(decompress_block_delta(dst, delta_cs, parent, n_pages, dec) == 0);
+	assert(memcmp(dec, child, block_bytes) == 0);
+
+	/* Case 2: Child identical to high-entropy parent -> 0-byte XOR delta. */
+	memcpy(child, parent, block_bytes);
+	delta_cs = compress_block_delta(child, parent, n_pages, dst, dst_cap, 1, &used_delta);
+	assert(used_delta);
+	assert(delta_cs == 0);
+	assert(decompress_block_delta(NULL, 0, parent, n_pages, dec) == 0);
+	assert(memcmp(dec, parent, block_bytes) == 0);
+
+	/* Case 3: All-zero child -> 0-byte standalone block, never marks delta. */
+	memset(child, 0, block_bytes);
+	delta_cs = compress_block_delta(child, parent, n_pages, dst, dst_cap, 1, &used_delta);
+	assert(!used_delta);
+	assert(delta_cs == 0);
+
+	/* Case 4: Unrelated high-entropy child -> non-regression fallback (used_delta=false). */
+	for (i = 0; i < block_bytes; i++) {
+		state ^= state << 13;
+		state ^= state >> 17;
+		state ^= state << 5;
+		child[i] = (char)(state >> 24);
+	}
+	delta_cs = compress_block_delta(child, parent, n_pages, dst, dst_cap, 1, &used_delta);
+	assert(!used_delta);
+	assert((size_t)delta_cs == block_bytes);
+	assert(decompress_block(dst, delta_cs, n_pages, dec) == 0);
+	assert(memcmp(dec, child, block_bytes) == 0);
+
+	/* Case 5: Parallel pool with mixed delta/non-delta jobs. */
+	batch_parent = malloc(4 * block_bytes);
+	batch_child = malloc(4 * block_bytes);
+	batch_dst = malloc(4 * dst_cap);
+	assert(batch_parent && batch_child && batch_dst);
+
+	for (i = 0; i < 4; i++) {
+		memcpy(batch_parent + i * block_bytes, parent, block_bytes);
+		memcpy(batch_child + i * block_bytes, parent, block_bytes);
+	}
+	/* Job 0: small mutation (delta wins) */
+	batch_child[0 * block_bytes + 4096] ^= 0x5a;
+	/* Job 1: identical to parent (0-byte delta wins) */
+	/* Job 2: unrelated high-entropy (plain fallback) */
+	memcpy(batch_child + 2 * block_bytes, child, block_bytes);
+	/* Job 3: no parent (NULL parent_src -> plain) */
+	memset(batch_child + 3 * block_bytes, 'Z', block_bytes);
+
+	memset(jobs, 0, sizeof(jobs));
+	for (i = 0; i < 4; i++) {
+		jobs[i].src = batch_child + i * block_bytes;
+		jobs[i].parent_src = (i == 3) ? NULL : (batch_parent + i * block_bytes);
+		jobs[i].dst = batch_dst + i * dst_cap;
+		jobs[i].dst_cap = dst_cap;
+		jobs[i].pages = n_pages;
+		jobs[i].acceleration = 1;
+		jobs[i].block_index = (int)i;
+		jobs[i].compressed_size = -1;
+	}
+
+	assert(compress_jobs_parallel_pool(&pool, jobs, 4, 4 * block_bytes, 0) == 0);
+	assert(jobs[0].used_delta && jobs[0].compressed_size > 0 && jobs[0].compressed_size < 1024);
+	assert(jobs[1].used_delta && jobs[1].compressed_size == 0);
+	assert(!jobs[2].used_delta && (size_t)jobs[2].compressed_size == block_bytes);
+	assert(!jobs[3].used_delta && jobs[3].compressed_size > 0 && (size_t)jobs[3].compressed_size < block_bytes);
+
+	for (i = 0; i < 4; i++) {
+		if (jobs[i].used_delta)
+			assert(decompress_block_delta(jobs[i].compressed_size ? jobs[i].dst : NULL,
+						      jobs[i].compressed_size, jobs[i].parent_src,
+						      n_pages, dec) == 0);
+		else
+			assert(decompress_block(jobs[i].dst, jobs[i].compressed_size, n_pages, dec) == 0);
+		assert(memcmp(dec, jobs[i].src, block_bytes) == 0);
+	}
+
+	compression_pool_destroy(pool);
+	free(batch_dst);
+	free(batch_child);
+	free(batch_parent);
+	free(dec);
+	free(dst);
+	free(child);
+	free(parent);
+}
+
 #endif
 
 static void test_vma_pagesize(void)
@@ -967,6 +1091,7 @@ int main(int argc, char *argv[], char *envp[])
 	test_parallel_decompression();
 	test_block_compression();
 	test_parallel_compression();
+	test_xor_delta_compression();
 #endif
 
 	pr_msg("OK\n");

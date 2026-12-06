@@ -328,6 +328,111 @@ int decompress_block(const char *src, int compressed_size,
 	return 0;
 }
 
+static void xor_diff(char *restrict out, const char *restrict a,
+		     const char *restrict b, size_t len)
+{
+	size_t i = 0;
+
+	for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+		uint64_t wa, wb, wr;
+
+		__builtin_memcpy(&wa, a + i, sizeof(wa));
+		__builtin_memcpy(&wb, b + i, sizeof(wb));
+		wr = wa ^ wb;
+		__builtin_memcpy(out + i, &wr, sizeof(wr));
+	}
+	for (; i < len; i++)
+		out[i] = (char)((unsigned char)a[i] ^ (unsigned char)b[i]);
+}
+
+static void xor_into(char *restrict dst, const char *restrict src, size_t len)
+{
+	size_t i = 0;
+
+	for (; i + sizeof(uint64_t) <= len; i += sizeof(uint64_t)) {
+		uint64_t wd, ws;
+
+		__builtin_memcpy(&wd, dst + i, sizeof(wd));
+		__builtin_memcpy(&ws, src + i, sizeof(ws));
+		wd ^= ws;
+		__builtin_memcpy(dst + i, &wd, sizeof(wd));
+	}
+	for (; i < len; i++)
+		dst[i] = (char)((unsigned char)dst[i] ^ (unsigned char)src[i]);
+}
+
+int compress_block_delta(const char *src, const char *parent,
+			 unsigned int n_pages, char *dst,
+			 size_t dst_cap, int acceleration, bool *used_delta)
+{
+	size_t block_bytes;
+	int plain_cs, delta_cs;
+	char *xor_buf = NULL;
+	char *delta_dst = NULL;
+
+	if (!used_delta) {
+		pr_err("compress_block_delta: NULL used_delta pointer\n");
+		return -1;
+	}
+	*used_delta = false;
+
+	if (!parent)
+		return compress_block(src, n_pages, dst, dst_cap, acceleration);
+
+	if (n_pages == 0 || n_pages > MAX_BLOCK_PAGES) {
+		pr_err("compress_block_delta: invalid n_pages %u\n", n_pages);
+		return -1;
+	}
+	if (!src || !dst) {
+		pr_err("compress_block_delta: invalid buffer\n");
+		return -1;
+	}
+
+	plain_cs = compress_block(src, n_pages, dst, dst_cap, acceleration);
+	if (plain_cs <= 0)
+		return plain_cs;
+
+	block_bytes = (size_t)n_pages * PAGE_SIZE;
+	xor_buf = xmalloc(block_bytes);
+	delta_dst = xmalloc(dst_cap);
+	if (!xor_buf || !delta_dst) {
+		xfree(delta_dst);
+		xfree(xor_buf);
+		return plain_cs;
+	}
+
+	xor_diff(xor_buf, src, parent, block_bytes);
+	delta_cs = compress_block(xor_buf, n_pages, delta_dst, dst_cap, acceleration);
+	if (delta_cs >= 0 &&
+	    (delta_cs == 0 || (delta_cs < plain_cs && (size_t)delta_cs <= ((size_t)plain_cs * 7) / 8))) {
+		if (delta_cs > 0)
+			memcpy(dst, delta_dst, (size_t)delta_cs);
+		*used_delta = true;
+		xfree(delta_dst);
+		xfree(xor_buf);
+		return delta_cs;
+	}
+
+	xfree(delta_dst);
+	xfree(xor_buf);
+	return plain_cs;
+}
+
+int decompress_block_delta(const char *src, int compressed_size,
+			   const char *parent, unsigned int n_pages,
+			   char *dst)
+{
+	if (!parent) {
+		pr_err("decompress_block_delta: NULL parent buffer\n");
+		return -1;
+	}
+	if (decompress_block(src, compressed_size, n_pages, dst))
+		return -1;
+
+	xor_into(dst, parent, (size_t)n_pages * PAGE_SIZE);
+	return 0;
+}
+
 /*
  * A decompression batch starts when a pagemap reader hands the pool a list of
  * independent jobs. The pool borrows that list and its buffers; the API caller
@@ -1619,6 +1724,7 @@ static int compress_job_run(struct compress_job *job)
 		return -1;
 
 	block_bytes = (size_t)job->pages * PAGE_SIZE;
+	job->used_delta = false;
 
 	if (job->force_raw) {
 		for (i = 0; i < job->pages; i++) {
@@ -1636,7 +1742,12 @@ static int compress_job_run(struct compress_job *job)
 		return 0;
 	}
 
-	job->compressed_size = compress_block(job->src, job->pages, job->dst, job->dst_cap, job->acceleration);
+	if (job->parent_src)
+		job->compressed_size = compress_block_delta(job->src, job->parent_src, job->pages,
+							    job->dst, job->dst_cap, job->acceleration,
+							    &job->used_delta);
+	else
+		job->compressed_size = compress_block(job->src, job->pages, job->dst, job->dst_cap, job->acceleration);
 	return job->compressed_size < 0 ? -1 : 0;
 }
 

@@ -61,21 +61,23 @@ static void psi2iovec(struct page_server_iov *ps, struct iovec *iov)
 #define PS_IOV_ADD_F_COMPRESSED_BLOCK 9
 #define PS_IOV_STREAMS_INIT	      10
 #define PS_IOV_STREAMS_SYNC	      11
+#define PS_IOV_ADD_F_COMPRESSED_DELTA 12
 
 struct page_server_block_hdr {
 	u32 pages_per_block;
 	u32 nr_blocks;
 } __packed;
 
-#define PS_STREAM_MAGIC		  0x43525053U /* "CRPS" */
-#define PS_STREAM_VERSION	  1U
-#define PS_MAX_STREAMS		  64U
-#define PS_REORDER_WINDOW	  64U
-#define PS_DATA_SEQ_EOF		  UINT64_MAX
-#define PS_FRAME_COMPRESSED_NONE  0U
-#define PS_FRAME_COMPRESSED_LZ4	  1U
-#define PS_DATA_FRAME_MAX_PAYLOAD (64UL << 20)
-#define PS_WORKER_STACK_SIZE	  (256UL << 10)
+#define PS_STREAM_MAGIC		      0x43525053U /* "CRPS" */
+#define PS_STREAM_VERSION	      1U
+#define PS_MAX_STREAMS		      64U
+#define PS_REORDER_WINDOW	      64U
+#define PS_DATA_SEQ_EOF		      UINT64_MAX
+#define PS_FRAME_COMPRESSED_NONE      0U
+#define PS_FRAME_COMPRESSED_LZ4	      1U
+#define PS_FRAME_COMPRESSED_LZ4_DELTA 2U
+#define PS_DATA_FRAME_MAX_PAYLOAD     (64UL << 20)
+#define PS_WORKER_STACK_SIZE	      (256UL << 10)
 
 struct ps_stream_hello {
 	u32 magic;
@@ -406,9 +408,80 @@ static int write_pages_to_server(struct page_xfer *xfer, int p, unsigned long le
 
 #define COMPRESS_BATCH_MAX_BYTES (8UL << 20)
 
+static bool delta_bitmap_has_any(const uint8_t *bitmap, size_t len)
+{
+	size_t i;
+
+	if (!bitmap)
+		return false;
+	for (i = 0; i < len; i++) {
+		if (bitmap[i])
+			return true;
+	}
+	return false;
+}
+
+static int validate_delta_bitmap(const uint8_t *bitmap, size_t len, size_t nr_blocks)
+{
+	size_t expected_len = block_delta_bitmap_bytes(nr_blocks);
+	unsigned int rem = nr_blocks % 8;
+
+	if (len != expected_len) {
+		pr_err("Invalid delta_bitmap length %zu (expected %zu)\n", len, expected_len);
+		return -1;
+	}
+	if (rem && len > 0) {
+		uint8_t mask = (uint8_t)((1U << rem) - 1);
+
+		if (bitmap[len - 1] & ~mask) {
+			pr_err("Non-zero padding bits in delta_bitmap\n");
+			return -1;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Try to read @nr_pages contiguous pages starting at @vaddr from @parent into @buf.
+ * Returns 1 if all pages were read, 0 if any page is absent from @parent, or -1 on error.
+ */
+static int read_parent_pages_if_available(struct page_read *parent, unsigned long vaddr,
+					  unsigned long nr_pages, char *buf)
+{
+	unsigned long done = 0;
+
+	if (!parent)
+		return 0;
+
+	while (done < nr_pages) {
+		unsigned long cur_vaddr = vaddr + done * PAGE_SIZE;
+		unsigned long p_nr;
+		int ret;
+
+		ret = parent->seek_pagemap(parent, cur_vaddr);
+		if (ret < 0)
+			return -1;
+		if (ret == 0 || !parent->pe)
+			return 0;
+
+		p_nr = parent->pe->nr_pages - (cur_vaddr - parent->pe->vaddr) / PAGE_SIZE;
+		if (p_nr > nr_pages - done)
+			p_nr = nr_pages - done;
+
+		ret = parent->read_pages(parent, cur_vaddr, p_nr, buf + done * PAGE_SIZE, PR_ASAP);
+		if (ret < 0)
+			return -1;
+		done += p_nr;
+	}
+
+	return 1;
+}
+
 /*
  * Read up to @batch_blocks blocks from pipe @p into @src_buf, compress them in
  * parallel via xfer->comp_pool, and write results into @jobs[0..batch_blocks-1].
+ * When @parent_buf is non-NULL, reads matching parent pages per block so jobs
+ * can apply parent-relative XOR + LZ4 delta compression.
  */
 static int compress_pipe_batch(struct page_xfer *xfer, int p,
 			       unsigned int block_pages,
@@ -416,6 +489,8 @@ static int compress_pipe_batch(struct page_xfer *xfer, int p,
 			       size_t max_batch_blocks,
 			       int acceleration,
 			       char *src_buf,
+			       char *parent_buf,
+			       unsigned long base_vaddr,
 			       char *dst_buf,
 			       size_t dst_stride,
 			       struct compress_job *jobs,
@@ -436,11 +511,22 @@ static int compress_pipe_batch(struct page_xfer *xfer, int p,
 			return -1;
 
 		job->src = src_buf + src_off;
+		job->parent_src = NULL;
+		if (parent_buf && xfer->parent && !xfer->force_raw) {
+			unsigned long cur_vaddr = base_vaddr + pages_batch * PAGE_SIZE;
+			int pret = read_parent_pages_if_available(xfer->parent, cur_vaddr, cur_pages,
+								  parent_buf + src_off);
+			if (pret < 0)
+				return -1;
+			if (pret == 1)
+				job->parent_src = parent_buf + src_off;
+		}
 		job->dst = dst_buf + nr_jobs * dst_stride;
 		job->dst_cap = dst_stride;
 		job->pages = cur_pages;
 		job->acceleration = acceleration;
 		job->force_raw = xfer->force_raw;
+		job->used_delta = false;
 		job->block_index = (int)nr_jobs;
 		job->compressed_size = -1;
 
@@ -524,7 +610,8 @@ static int write_pages_to_server_compressed_common(struct page_xfer *xfer, int p
 		unsigned long batch_pages = 0;
 
 		if (compress_pipe_batch(xfer, p, block_pages, nr_pages - pages_done, max_batch_blocks,
-					acceleration, src_buf, dst_buf, cap, jobs, &batch_jobs, &batch_pages))
+					acceleration, src_buf, NULL, 0, dst_buf, cap, jobs,
+					&batch_jobs, &batch_pages))
 			goto out;
 
 		for (i = 0; i < batch_jobs; i++) {
@@ -1183,6 +1270,19 @@ static int write_pagemap_loc_compressed(struct page_xfer *xfer, struct iovec *io
 		xfer->pending_pe.b_layout.sizes = xzalloc(total_blocks * sizeof(uint32_t));
 		if (!xfer->pending_pe.b_layout.sizes)
 			return -1;
+		xfer->pending_pe.b_layout.delta_bitmap = NULL;
+		xfer->pending_pe.b_layout.delta_bitmap_len = 0;
+		if (opts.compress_delta && xfer->parent != NULL) {
+			size_t bmap_len = block_delta_bitmap_bytes(total_blocks);
+
+			xfer->pending_pe.b_layout.delta_bitmap = xzalloc(bmap_len);
+			if (!xfer->pending_pe.b_layout.delta_bitmap) {
+				xfree(xfer->pending_pe.b_layout.sizes);
+				xfer->pending_pe.b_layout.sizes = NULL;
+				return -1;
+			}
+			xfer->pending_pe.b_layout.delta_bitmap_len = bmap_len;
+		}
 		xfer->pending_pe.n_compressed = 0;
 		xfer->pending_pe.b_layout.total_bytes = 0;
 		xfer->pending_pe.payload_started = false;
@@ -1344,8 +1444,9 @@ static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned lo
 	unsigned int block_pages = xfer->pending_pe.b_layout.pages_per_block;
 	size_t block_bytes_max, cap, max_batch_blocks;
 	unsigned long pages_done, nr_call_pages, pages_left_call, nr_call_blocks;
-	char *src_buf = NULL, *dst_buf = NULL;
+	char *src_buf = NULL, *parent_buf = NULL, *dst_buf = NULL;
 	struct compress_job *jobs = NULL;
+	bool use_delta = xfer->pending_pe.b_layout.delta_bitmap != NULL;
 	int rc = -1;
 
 	if (len % PAGE_SIZE) {
@@ -1384,16 +1485,21 @@ static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned lo
 	src_buf = xmalloc(max_batch_blocks * block_bytes_max);
 	dst_buf = xmalloc(max_batch_blocks * cap);
 	jobs = xmalloc(max_batch_blocks * sizeof(*jobs));
-	if (!src_buf || !dst_buf || !jobs)
+	if (use_delta)
+		parent_buf = xmalloc(max_batch_blocks * block_bytes_max);
+	if (!src_buf || !dst_buf || !jobs || (use_delta && !parent_buf))
 		goto block_out;
 
 	pages_left_call = nr_call_pages;
 	while (pages_left_call > 0) {
 		size_t batch_jobs = 0, i;
 		unsigned long batch_pages = 0;
+		unsigned long cur_vaddr = xfer->pending_pe.vaddr +
+					  (pages_done + (nr_call_pages - pages_left_call)) * PAGE_SIZE;
 
 		if (compress_pipe_batch(xfer, p, block_pages, pages_left_call, max_batch_blocks,
-					acceleration, src_buf, dst_buf, cap, jobs, &batch_jobs, &batch_pages))
+					acceleration, src_buf, parent_buf, cur_vaddr, dst_buf, cap,
+					jobs, &batch_jobs, &batch_pages))
 			goto block_out;
 
 		for (i = 0; i < batch_jobs; i++) {
@@ -1403,6 +1509,8 @@ static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned lo
 
 			xfer->pending_pe.b_layout.sizes[idx] = cs;
 			xfer->pending_pe.b_layout.total_bytes += cs;
+			if (use_delta && jobs[i].used_delta)
+				block_delta_set(xfer->pending_pe.b_layout.delta_bitmap, idx);
 			if (cs > 0 && write_compressed_payload(xfer, jobs[i].dst, cs, (size_t)cs == block_bytes))
 				goto block_out;
 		}
@@ -1413,6 +1521,7 @@ static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned lo
 	rc = 0;
 block_out:
 	xfree(jobs);
+	xfree(parent_buf);
 	xfree(src_buf);
 	xfree(dst_buf);
 	if (rc < 0)
@@ -1422,7 +1531,9 @@ block_out:
 	if (xfer->pending_pe.n_compressed == xfer->pending_pe.b_layout.nr_blocks) {
 		PagemapEntry pe = PAGEMAP_ENTRY__INIT;
 		PagemapBlocks blocks = PAGEMAP_BLOCKS__INIT;
-		bool all_raw = pending_entry_is_all_raw(xfer);
+		bool any_delta = delta_bitmap_has_any(xfer->pending_pe.b_layout.delta_bitmap,
+						      xfer->pending_pe.b_layout.delta_bitmap_len);
+		bool all_raw = !any_delta && pending_entry_is_all_raw(xfer);
 
 		pe.vaddr = xfer->pending_pe.vaddr;
 		pe.nr_pages = xfer->pending_pe.nr_pages;
@@ -1439,6 +1550,11 @@ block_out:
 			blocks.n_block_sizes = xfer->pending_pe.b_layout.nr_blocks;
 			blocks.total_payload_size = xfer->pending_pe.b_layout.total_bytes;
 			blocks.pages_per_block = block_pages;
+			if (any_delta) {
+				blocks.has_delta_bitmap = true;
+				blocks.delta_bitmap.data = xfer->pending_pe.b_layout.delta_bitmap;
+				blocks.delta_bitmap.len = xfer->pending_pe.b_layout.delta_bitmap_len;
+			}
 			pe.blocks = &blocks;
 		}
 
@@ -1447,6 +1563,9 @@ block_out:
 
 		xfree(xfer->pending_pe.b_layout.sizes);
 		xfer->pending_pe.b_layout.sizes = NULL;
+		xfree(xfer->pending_pe.b_layout.delta_bitmap);
+		xfer->pending_pe.b_layout.delta_bitmap = NULL;
+		xfer->pending_pe.b_layout.delta_bitmap_len = 0;
 		xfer->pending_pe.payload_started = false;
 	}
 
@@ -1584,6 +1703,9 @@ static void close_page_xfer(struct page_xfer *xfer)
 	}
 	xfree(xfer->pending_pe.b_layout.sizes);
 	xfer->pending_pe.b_layout.sizes = NULL;
+	xfree(xfer->pending_pe.b_layout.delta_bitmap);
+	xfer->pending_pe.b_layout.delta_bitmap = NULL;
+	xfer->pending_pe.b_layout.delta_bitmap_len = 0;
 	close_image(xfer->pi);
 	close_image(xfer->pmi);
 }
@@ -1645,6 +1767,8 @@ static int open_page_local_xfer(struct page_xfer *xfer, int fd_type, unsigned lo
 
 out:
 	xfer->pending_pe.b_layout.sizes = NULL;
+	xfer->pending_pe.b_layout.delta_bitmap = NULL;
+	xfer->pending_pe.b_layout.delta_bitmap_len = 0;
 	xfer->pending_pe.payload_started = false;
 	xfer->pages_image_offset = 0;
 	xfer->force_raw = false;
@@ -2483,19 +2607,24 @@ static int page_server_add_compressed(int sk, struct page_server_iov *pi, u32 fl
 
 /*
  * Receive pre-compressed multi-page blocks from the network
- * (PS_IOV_ADD_F_COMPRESSED_BLOCK). The client sends a page_server_block_hdr
- * followed by [uint32_t cs][cs bytes] for each block. Zero blocks send cs=0
- * with no payload; raw blocks send cs=cur_pages*PAGE_SIZE.
+ * (PS_IOV_ADD_F_COMPRESSED_BLOCK or PS_IOV_ADD_F_COMPRESSED_DELTA).
+ * The client sends a page_server_block_hdr, an optional delta_bitmap
+ * ((nr_blocks+7)/8 bytes when @has_delta is true), followed by
+ * [uint32_t cs][cs bytes] for each block. Zero blocks send cs=0 with no
+ * payload; raw blocks send cs=cur_pages*PAGE_SIZE.
  */
-static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, u32 flags)
+static int page_server_add_compressed_block_common(int sk, struct page_server_iov *pi, u32 flags, bool has_delta)
 {
 	struct page_xfer *lxfer = &cxfer.loc_xfer;
 	struct iovec iov;
 	struct page_server_block_hdr hdr;
 	unsigned long expected_blocks;
 	uint32_t *block_sizes = NULL;
+	uint8_t *delta_bitmap = NULL;
+	size_t delta_bitmap_len = 0;
 	char *buf = NULL;
 	uint64_t total_compressed_size = 0;
+	bool any_delta = false;
 	bool all_raw = true;
 	bool payload_started = false;
 	uint32_t i;
@@ -2503,7 +2632,8 @@ static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, 
 
 	if (validate_page_server_iov(pi, flags))
 		return -1;
-	pr_debug("Adding compressed blocks %" PRIx64 " - %" PRIx64 "\n",
+	pr_debug("Adding compressed blocks%s %" PRIx64 " - %" PRIx64 "\n",
+		 has_delta ? " (delta)" : "",
 		 pi->vaddr, pi->vaddr + pi->nr_pages * PAGE_SIZE);
 
 	if (prep_loc_xfer(pi))
@@ -2517,7 +2647,7 @@ static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, 
 		return 0;
 	}
 
-	if (opts.auto_dedup && lxfer->parent != NULL) {
+	if (opts.auto_dedup && lxfer->parent != NULL && !has_delta) {
 		if (dedup_one_iovec(lxfer->parent, encode_pointer(iov.iov_base), iov.iov_len) == -1) {
 			pr_err("Auto-deduplication failed\n");
 			return -1;
@@ -2543,6 +2673,20 @@ static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, 
 	buf = xmalloc((size_t)hdr.pages_per_block * PAGE_SIZE);
 	if (!block_sizes || !buf)
 		goto out;
+
+	if (has_delta) {
+		delta_bitmap_len = block_delta_bitmap_bytes(hdr.nr_blocks);
+		delta_bitmap = xmalloc(delta_bitmap_len);
+		if (!delta_bitmap)
+			goto out;
+		if (recv_full(sk, delta_bitmap, delta_bitmap_len, "compressed delta bitmap"))
+			goto out;
+		if (validate_delta_bitmap(delta_bitmap, delta_bitmap_len, hdr.nr_blocks))
+			goto out;
+		any_delta = delta_bitmap_has_any(delta_bitmap, delta_bitmap_len);
+		if (any_delta)
+			all_raw = false;
+	}
 
 	for (i = 0; i < hdr.nr_blocks; i++) {
 		unsigned long pages_done = (unsigned long)i * hdr.pages_per_block;
@@ -2592,6 +2736,11 @@ static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, 
 			blocks.n_block_sizes = hdr.nr_blocks;
 			blocks.total_payload_size = total_compressed_size;
 			blocks.pages_per_block = hdr.pages_per_block;
+			if (any_delta) {
+				blocks.has_delta_bitmap = true;
+				blocks.delta_bitmap.data = delta_bitmap;
+				blocks.delta_bitmap.len = delta_bitmap_len;
+			}
 			pe.blocks = &blocks;
 		}
 
@@ -2601,9 +2750,20 @@ static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, 
 
 	ret = 0;
 out:
+	xfree(delta_bitmap);
 	xfree(buf);
 	xfree(block_sizes);
 	return ret;
+}
+
+static int page_server_add_compressed_block(int sk, struct page_server_iov *pi, u32 flags)
+{
+	return page_server_add_compressed_block_common(sk, pi, flags, false);
+}
+
+static int page_server_add_compressed_delta(int sk, struct page_server_iov *pi, u32 flags)
+{
+	return page_server_add_compressed_block_common(sk, pi, flags, true);
 }
 
 static int page_server_add(int sk, struct page_server_iov *pi, u32 flags)
@@ -2809,17 +2969,30 @@ static int ps_rx_commit_frame(const struct ps_rx_frame *f)
 		return 0;
 	}
 
-	/* PS_FRAME_COMPRESSED_LZ4 */
+	/* PS_FRAME_COMPRESSED_LZ4 or PS_FRAME_COMPRESSED_LZ4_DELTA */
 	{
+		bool has_delta = (f->compressed == PS_FRAME_COMPRESSED_LZ4_DELTA);
 		size_t sizes_bytes = (size_t)f->nr_blocks * sizeof(uint32_t);
+		size_t bmap_bytes = has_delta ? block_delta_bitmap_bytes(f->nr_blocks) : 0;
+		size_t meta_bytes = sizes_bytes + bmap_bytes;
 		uint32_t *block_sizes = (uint32_t *)f->payload;
-		const char *data_ptr = f->payload + sizes_bytes;
+		uint8_t *delta_bitmap = has_delta ? (uint8_t *)(f->payload + sizes_bytes) : NULL;
+		const char *data_ptr = f->payload + meta_bytes;
 		uint64_t total_compressed = 0;
+		bool any_delta = false;
 		bool all_raw = true;
 		bool payload_started = false;
 		uint32_t i;
 
-		if (opts.auto_dedup && lxfer->parent != NULL) {
+		if (has_delta) {
+			if (validate_delta_bitmap(delta_bitmap, bmap_bytes, f->nr_blocks))
+				return -1;
+			any_delta = delta_bitmap_has_any(delta_bitmap, bmap_bytes);
+			if (any_delta)
+				all_raw = false;
+		}
+
+		if (opts.auto_dedup && lxfer->parent != NULL && !has_delta) {
 			if (dedup_one_iovec(lxfer->parent, encode_pointer(iov.iov_base), iov.iov_len) == -1) {
 				pr_err("Auto-deduplication failed\n");
 				return -1;
@@ -2848,9 +3021,9 @@ static int ps_rx_commit_frame(const struct ps_rx_frame *f)
 			total_compressed += cs;
 		}
 
-		if (total_compressed != f->payload_bytes - sizes_bytes) {
+		if (total_compressed != f->payload_bytes - meta_bytes) {
 			pr_err("Multi-stream compressed payload mismatch: sum=%" PRIu64 " wire=%" PRIu64 "\n",
-			       total_compressed, f->payload_bytes - sizes_bytes);
+			       total_compressed, f->payload_bytes - meta_bytes);
 			return -1;
 		}
 
@@ -2871,6 +3044,11 @@ static int ps_rx_commit_frame(const struct ps_rx_frame *f)
 				blocks.n_block_sizes = f->nr_blocks;
 				blocks.total_payload_size = total_compressed;
 				blocks.pages_per_block = f->pages_per_block;
+				if (any_delta) {
+					blocks.has_delta_bitmap = true;
+					blocks.delta_bitmap.data = delta_bitmap;
+					blocks.delta_bitmap.len = bmap_bytes;
+				}
 				pe.blocks = &blocks;
 			}
 
@@ -2909,9 +3087,10 @@ static int ps_rx_validate_hdr(const struct ps_data_frame_hdr *hdr)
 		return 0;
 	}
 
-	if (hdr->compressed == PS_FRAME_COMPRESSED_LZ4) {
+	if (hdr->compressed == PS_FRAME_COMPRESSED_LZ4 ||
+	    hdr->compressed == PS_FRAME_COMPRESSED_LZ4_DELTA) {
 		unsigned long expected_blocks;
-		size_t sizes_bytes;
+		size_t meta_bytes;
 
 		if (hdr->pages_per_block == 0 || hdr->pages_per_block > MAX_BLOCK_PAGES) {
 			pr_err("Invalid multi-stream pages_per_block %u\n", hdr->pages_per_block);
@@ -2923,9 +3102,11 @@ static int ps_rx_validate_hdr(const struct ps_data_frame_hdr *hdr)
 			       hdr->nr_blocks, expected_blocks);
 			return -1;
 		}
-		sizes_bytes = (size_t)hdr->nr_blocks * sizeof(uint32_t);
-		if (hdr->payload_bytes < sizes_bytes) {
-			pr_err("Multi-stream compressed payload too short for block sizes\n");
+		meta_bytes = (size_t)hdr->nr_blocks * sizeof(uint32_t);
+		if (hdr->compressed == PS_FRAME_COMPRESSED_LZ4_DELTA)
+			meta_bytes += block_delta_bitmap_bytes(hdr->nr_blocks);
+		if (hdr->payload_bytes < meta_bytes) {
+			pr_err("Multi-stream compressed payload too short for block metadata\n");
 			return -1;
 		}
 		return 0;
@@ -3304,6 +3485,12 @@ static int page_server_serve(int sk, int listen_sk)
 			u32 flags = decode_ps_flags(pi.cmd);
 
 			ret = page_server_add_compressed_block(sk, &pi, flags);
+			break;
+		}
+		case PS_IOV_ADD_F_COMPRESSED_DELTA: {
+			u32 flags = decode_ps_flags(pi.cmd);
+
+			ret = page_server_add_compressed_delta(sk, &pi, flags);
 			break;
 		}
 		case PS_IOV_ADD_F:
