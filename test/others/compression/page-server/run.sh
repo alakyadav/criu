@@ -124,6 +124,19 @@ check_invalid_threads ""
 check_valid_threads 0 $((PORT + 1))
 check_valid_threads 1 $((PORT + 2))
 
+rm -f "$LOG"
+set +e
+timeout --foreground --kill-after=1s 5s \
+	"${CRIU}" page-server --no-default-config -D . --port "$PORT" \
+	--compress-threads=9999 > "$LOG" 2>&1
+status=$?
+set -e
+if [ "$status" -ne 1 ]; then
+	fail "out-of-range --compress-threads returned $status"
+fi
+grep -q "Invalid --compress-threads" "$LOG" || \
+	fail "out-of-range --compress-threads was not rejected"
+
 PYTHONPATH="${BASE_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}" \
 	python3 ./verify_block_xfer.py "${CRIU}" $((PORT + 3))
 

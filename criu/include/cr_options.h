@@ -267,6 +267,14 @@ struct cr_options {
 	 */
 	unsigned int decompress_threads;
 
+	/*
+	 * Worker concurrency for LZ4 encoding during dump/pre-dump, including
+	 * the calling thread. 0 selects automatic concurrency (available CPUs);
+	 * 1, the default, keeps LZ4 encoding serial; values above 1 cap
+	 * concurrency.
+	 */
+	unsigned int compress_threads;
+
 	/* This stores which method to use for file validation. */
 	int file_validation_method;
 

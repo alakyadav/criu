@@ -244,7 +244,6 @@ static void tcp_nodelay(int sk, bool on)
 
 static int write_fd_full(int fd, const void *buf, size_t size);
 static int read_pipe_full(int fd, void *buf, size_t count);
-static bool block_is_all_zero(const char *buf, unsigned int nr_pages);
 
 static inline unsigned int ps_compress_block_pages(void)
 {
@@ -279,92 +278,79 @@ static int write_pages_to_server(struct page_xfer *xfer, int p, unsigned long le
 	return 0;
 }
 
+#define COMPRESS_BATCH_MAX_BYTES (8UL << 20)
+
 /*
- * Compress pages and send them over the network. For each page,
- * send a uint32_t compressed size followed by the compressed data.
- * Zero pages send compressed_size=0 with no data. This avoids
- * transferring full uncompressed pages over the network.
+ * Read up to @batch_blocks blocks from pipe @p into @src_buf, compress them in
+ * parallel via xfer->comp_pool, and write results into @jobs[0..batch_blocks-1].
  */
-static int write_pages_to_server_compressed(struct page_xfer *xfer, int p, unsigned long len)
+static int compress_pipe_batch(struct page_xfer *xfer, int p,
+			       unsigned int block_pages,
+			       unsigned long pages_remaining,
+			       size_t max_batch_blocks,
+			       int acceleration,
+			       char *src_buf,
+			       char *dst_buf,
+			       size_t dst_stride,
+			       struct compress_job *jobs,
+			       size_t *out_nr_jobs,
+			       unsigned long *out_pages)
 {
-	char buf[PAGE_SIZE], compressed_buf[PAGE_COMPRESSED_SIZE_BOUND];
-	unsigned long off = 0;
-	int acceleration = LZ4_DEFAULT_ACCELERATION;
+	size_t nr_jobs = 0;
+	size_t src_off = 0;
+	unsigned long pages_batch = 0;
 
-	if (opts.compress_acceleration)
-		acceleration = opts.compress_acceleration;
+	while (pages_batch < pages_remaining && nr_jobs < max_batch_blocks) {
+		unsigned long left = pages_remaining - pages_batch;
+		unsigned int cur_pages = left < block_pages ? (unsigned int)left : block_pages;
+		size_t block_bytes = (size_t)cur_pages * PAGE_SIZE;
+		struct compress_job *job = &jobs[nr_jobs];
 
-	while (off < len) {
-		ssize_t ret;
-		ssize_t cur = 0;
-		uint32_t compressed_size;
-
-		while (cur < PAGE_SIZE) {
-			ret = read(p, buf + cur, PAGE_SIZE - cur);
-			if (ret < 0) {
-				if (errno == EINTR)
-					continue;
-				pr_perror("Unable to read page data");
-				return -1;
-			}
-			if (ret == 0) {
-				pr_err("Pipe closed unexpectedly\n");
-				return -1;
-			}
-			cur += ret;
-		}
-		off += PAGE_SIZE;
-
-		if (xfer->force_raw) {
-			compressed_size = PAGE_SIZE;
-		} else {
-			int r = compress_block(buf, 1, compressed_buf, PAGE_COMPRESSED_SIZE_BOUND, acceleration);
-			if (r < 0)
-				return -1;
-			compressed_size = r;
-		}
-
-		/* Send compressed size */
-		if (send_full(xfer->sk, &compressed_size, sizeof(compressed_size), "compressed size"))
+		if (read_pipe_full(p, src_buf + src_off, block_bytes))
 			return -1;
 
-		/* Send page data (compressed, raw, or nothing for zero) */
-		if (compressed_size == 0) {
-			/* Zero page, nothing to send */
-		} else if (compressed_size == PAGE_SIZE) {
-			/* Raw page: incompressible, send the original PAGE_SIZE bytes */
-			if (send_full(xfer->sk, buf, PAGE_SIZE, "raw page"))
-				return -1;
-		} else {
-			/* Compressed page: send the compressed_size-byte LZ4 block */
-			if (send_full(xfer->sk, compressed_buf, compressed_size, "compressed page"))
-				return -1;
-		}
+		job->src = src_buf + src_off;
+		job->dst = dst_buf + nr_jobs * dst_stride;
+		job->dst_cap = dst_stride;
+		job->pages = cur_pages;
+		job->acceleration = acceleration;
+		job->force_raw = xfer->force_raw;
+		job->block_index = (int)nr_jobs;
+		job->compressed_size = -1;
+
+		src_off += block_bytes;
+		pages_batch += cur_pages;
+		nr_jobs++;
 	}
 
+	if (compress_jobs_parallel_pool(&xfer->comp_pool, jobs, nr_jobs, src_off, opts.compress_threads))
+		return -1;
+
+	*out_nr_jobs = nr_jobs;
+	*out_pages = pages_batch;
 	return 0;
 }
 
 /*
- * Compress multi-page blocks and send them over the network using
- * PS_IOV_ADD_F_COMPRESSED_BLOCK. Sends a page_server_block_hdr followed by
- * [uint32_t cs][cs bytes of payload] packed per block so each block is
- * transmitted in a single send_full() call.
+ * Compress pages/blocks in bounded parallel batches and send them over the
+ * network. When @send_hdr is true (PS_IOV_ADD_F_COMPRESSED_BLOCK), sends a
+ * page_server_block_hdr first; otherwise uses legacy PS_IOV_ADD_F_COMPRESSED.
+ * Within each batch, all [uint32_t cs][payload] entries are compacted into one
+ * buffer and transmitted in a single send_full() call.
  */
-static int write_pages_to_server_compressed_block(struct page_xfer *xfer, int p, unsigned long len)
+static int write_pages_to_server_compressed_common(struct page_xfer *xfer, int p, unsigned long len,
+						   unsigned int block_pages, bool send_hdr)
 {
-	unsigned int block_pages = ps_compress_block_pages();
-	unsigned long nr_pages;
-	unsigned long nr_blocks;
+	unsigned long nr_pages, nr_blocks;
 	unsigned long pages_done = 0;
 	int acceleration = LZ4_DEFAULT_ACCELERATION;
-	struct page_server_block_hdr hdr;
-	size_t block_bytes_max, cap;
-	char *src_buf = NULL, *wire_buf = NULL;
+	size_t block_bytes_max, cap, max_batch_blocks;
+	char *src_buf = NULL, *dst_buf = NULL, *wire_buf = NULL;
+	struct compress_job *jobs = NULL;
 	int rc = -1;
 
 	if (len % PAGE_SIZE) {
-		pr_err("Unaligned compressed block transfer length %lu\n", len);
+		pr_err("Unaligned compressed transfer length %lu\n", len);
 		return -1;
 	}
 	if (block_pages == 0 || block_pages > MAX_BLOCK_PAGES) {
@@ -374,7 +360,7 @@ static int write_pages_to_server_compressed_block(struct page_xfer *xfer, int p,
 
 	nr_pages = len / PAGE_SIZE;
 	nr_blocks = block_nr_blocks(nr_pages, block_pages);
-	if ((uint64_t)nr_blocks > UINT32_MAX) {
+	if (send_hdr && (uint64_t)nr_blocks > UINT32_MAX) {
 		pr_err("Too many compressed blocks for page-server transfer: %lu\n", nr_blocks);
 		return -1;
 	}
@@ -382,53 +368,73 @@ static int write_pages_to_server_compressed_block(struct page_xfer *xfer, int p,
 	if (opts.compress_acceleration)
 		acceleration = opts.compress_acceleration;
 
-	hdr.pages_per_block = block_pages;
-	hdr.nr_blocks = (u32)nr_blocks;
-	if (send_full(xfer->sk, &hdr, sizeof(hdr), "compressed block header"))
-		return -1;
+	if (send_hdr) {
+		struct page_server_block_hdr hdr = {
+			.pages_per_block = block_pages,
+			.nr_blocks = (u32)nr_blocks,
+		};
+
+		if (send_full(xfer->sk, &hdr, sizeof(hdr), "compressed block header"))
+			return -1;
+	}
 
 	block_bytes_max = (size_t)block_pages * PAGE_SIZE;
 	cap = BLOCK_COMPRESSED_SIZE_BOUND(block_pages);
-	src_buf = xmalloc(block_bytes_max);
-	wire_buf = xmalloc(sizeof(uint32_t) + cap);
-	if (!src_buf || !wire_buf)
+	max_batch_blocks = COMPRESS_BATCH_MAX_BYTES / block_bytes_max;
+	if (!max_batch_blocks)
+		max_batch_blocks = 1;
+	if (max_batch_blocks > nr_blocks)
+		max_batch_blocks = nr_blocks;
+
+	src_buf = xmalloc(max_batch_blocks * block_bytes_max);
+	dst_buf = xmalloc(max_batch_blocks * cap);
+	wire_buf = xmalloc(max_batch_blocks * (sizeof(uint32_t) + block_bytes_max));
+	jobs = xmalloc(max_batch_blocks * sizeof(*jobs));
+	if (!src_buf || !dst_buf || !wire_buf || !jobs)
 		goto out;
 
 	while (pages_done < nr_pages) {
-		unsigned long pages_left = nr_pages - pages_done;
-		unsigned int this_block = pages_left < block_pages ? (unsigned int)pages_left : block_pages;
-		size_t block_bytes = (size_t)this_block * PAGE_SIZE;
-		uint32_t cs;
+		size_t batch_jobs = 0, wire_len = 0, i;
+		unsigned long batch_pages = 0;
 
-		if (read_pipe_full(p, src_buf, block_bytes))
+		if (compress_pipe_batch(xfer, p, block_pages, nr_pages - pages_done, max_batch_blocks,
+					acceleration, src_buf, dst_buf, cap, jobs, &batch_jobs, &batch_pages))
 			goto out;
-		pages_done += this_block;
 
-		if (xfer->force_raw) {
-			if (block_is_all_zero(src_buf, this_block)) {
-				cs = 0;
-			} else {
-				cs = (uint32_t)block_bytes;
-				memcpy(wire_buf + sizeof(uint32_t), src_buf, block_bytes);
+		for (i = 0; i < batch_jobs; i++) {
+			uint32_t cs = (uint32_t)jobs[i].compressed_size;
+
+			memcpy(wire_buf + wire_len, &cs, sizeof(cs));
+			wire_len += sizeof(cs);
+			if (cs > 0) {
+				memcpy(wire_buf + wire_len, jobs[i].dst, cs);
+				wire_len += cs;
 			}
-		} else {
-			int r = compress_block(src_buf, this_block, wire_buf + sizeof(uint32_t), cap, acceleration);
-
-			if (r < 0)
-				goto out;
-			cs = (uint32_t)r;
 		}
 
-		memcpy(wire_buf, &cs, sizeof(cs));
-		if (send_full(xfer->sk, wire_buf, sizeof(cs) + cs, "compressed block"))
+		if (send_full(xfer->sk, wire_buf, wire_len, "compressed batch"))
 			goto out;
+
+		pages_done += batch_pages;
 	}
 
 	rc = 0;
 out:
-	xfree(src_buf);
+	xfree(jobs);
 	xfree(wire_buf);
+	xfree(dst_buf);
+	xfree(src_buf);
 	return rc;
+}
+
+static int write_pages_to_server_compressed(struct page_xfer *xfer, int p, unsigned long len)
+{
+	return write_pages_to_server_compressed_common(xfer, p, len, 1, false);
+}
+
+static int write_pages_to_server_compressed_block(struct page_xfer *xfer, int p, unsigned long len)
+{
+	return write_pages_to_server_compressed_common(xfer, p, len, ps_compress_block_pages(), true);
 }
 
 static int write_pagemap_to_server(struct page_xfer *xfer, struct iovec *iov, u32 flags)
@@ -453,6 +459,8 @@ static int write_pagemap_to_server(struct page_xfer *xfer, struct iovec *iov, u3
 
 static void close_server_xfer(struct page_xfer *xfer)
 {
+	compression_pool_destroy(xfer->comp_pool);
+	xfer->comp_pool = NULL;
 	xfer->sk = -1;
 }
 
@@ -464,6 +472,7 @@ static int open_page_server_xfer(struct page_xfer *xfer, int fd_type, unsigned l
 	};
 
 	xfer->sk = page_server_sk;
+	xfer->comp_pool = NULL;
 	xfer->write_pagemap = write_pagemap_to_server;
 	if (!opts.compress_mode)
 		xfer->write_pages = write_pages_to_server;
@@ -687,17 +696,6 @@ static int read_pipe_full(int fd, void *buf, size_t count)
 	return 0;
 }
 
-static bool block_is_all_zero(const char *buf, unsigned int nr_pages)
-{
-	unsigned int i;
-
-	for (i = 0; i < nr_pages; i++)
-		if (!page_is_all_zero(buf + (size_t)i * PAGE_SIZE))
-			return false;
-
-	return true;
-}
-
 static bool pending_entry_is_all_raw(const struct page_xfer *xfer)
 {
 	unsigned int block_pages = xfer->pending_pe.b_layout.pages_per_block;
@@ -718,16 +716,21 @@ static bool pending_entry_is_all_raw(const struct page_xfer *xfer)
 
 static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned long len)
 {
-	unsigned long off = 0;
 	int acceleration = LZ4_DEFAULT_ACCELERATION;
 	unsigned int block_pages = xfer->pending_pe.b_layout.pages_per_block;
-	size_t block_bytes_max;
-	size_t cap;
-	unsigned long pages_done;
-	char *src_buf, *dst_buf;
+	size_t block_bytes_max, cap, max_batch_blocks;
+	unsigned long pages_done, nr_call_pages, pages_left_call, nr_call_blocks;
+	char *src_buf = NULL, *dst_buf = NULL;
+	struct compress_job *jobs = NULL;
 	int rc = -1;
 
-	if (len / PAGE_SIZE > xfer->pending_pe.nr_pages) {
+	if (len % PAGE_SIZE) {
+		pr_err("write_pages len %lu is not page-aligned\n", len);
+		return -1;
+	}
+	nr_call_pages = len / PAGE_SIZE;
+	pages_done = (unsigned long)xfer->pending_pe.n_compressed * block_pages;
+	if (nr_call_pages > xfer->pending_pe.nr_pages - pages_done) {
 		pr_err("write_pages len %lu exceeds pending pagemap (%lu pages)\n", len, xfer->pending_pe.nr_pages);
 		return -1;
 	}
@@ -742,59 +745,50 @@ static int write_pages_loc_compressed(struct page_xfer *xfer, int p, unsigned lo
 		acceleration = opts.compress_acceleration;
 
 	/*
-	 * Accumulate block_pages worth of data and compress as one LZ4 block.
-	 * The last block may be short if nr_pages % block_pages != 0.
+	 * Compress batches of up to COMPRESS_BATCH_MAX_BYTES in parallel via
+	 * xfer->comp_pool. The last block may be short if nr_pages % block_pages != 0.
 	 */
 	block_bytes_max = (size_t)block_pages * PAGE_SIZE;
 	cap = BLOCK_COMPRESSED_SIZE_BOUND(block_pages);
-	src_buf = xmalloc(block_bytes_max);
-	dst_buf = xfer->force_raw ? NULL : xmalloc(cap);
-	if (!src_buf || (!xfer->force_raw && !dst_buf))
+	nr_call_blocks = block_nr_blocks(nr_call_pages, block_pages);
+	max_batch_blocks = COMPRESS_BATCH_MAX_BYTES / block_bytes_max;
+	if (!max_batch_blocks)
+		max_batch_blocks = 1;
+	if (max_batch_blocks > nr_call_blocks)
+		max_batch_blocks = nr_call_blocks;
+
+	src_buf = xmalloc(max_batch_blocks * block_bytes_max);
+	dst_buf = xmalloc(max_batch_blocks * cap);
+	jobs = xmalloc(max_batch_blocks * sizeof(*jobs));
+	if (!src_buf || !dst_buf || !jobs)
 		goto block_out;
 
-	pages_done = (unsigned long)xfer->pending_pe.n_compressed * block_pages;
+	pages_left_call = nr_call_pages;
+	while (pages_left_call > 0) {
+		size_t batch_jobs = 0, i;
+		unsigned long batch_pages = 0;
 
-	while (off < len) {
-		unsigned long pages_left = xfer->pending_pe.nr_pages - pages_done;
-		unsigned int this_block = pages_left < block_pages ? pages_left : block_pages;
-		size_t block_bytes = (size_t)this_block * PAGE_SIZE;
-		const char *payload = dst_buf;
-		int cs;
-		size_t idx;
-
-		if (off + block_bytes > len) {
-			pr_err("write_pages len mismatch in block mode\n");
+		if (compress_pipe_batch(xfer, p, block_pages, pages_left_call, max_batch_blocks,
+					acceleration, src_buf, dst_buf, cap, jobs, &batch_jobs, &batch_pages))
 			goto block_out;
-		}
 
-		if (read_pipe_full(p, src_buf, block_bytes))
-			goto block_out;
-		off += block_bytes;
-		pages_done += this_block;
+		for (i = 0; i < batch_jobs; i++) {
+			size_t idx = xfer->pending_pe.n_compressed++;
+			int cs = jobs[i].compressed_size;
+			size_t block_bytes = (size_t)jobs[i].pages * PAGE_SIZE;
 
-		idx = xfer->pending_pe.n_compressed++;
-
-		if (xfer->force_raw) {
-			if (block_is_all_zero(src_buf, this_block)) {
-				cs = 0;
-			} else {
-				cs = (int)block_bytes;
-				payload = src_buf;
-			}
-		} else {
-			cs = compress_block(src_buf, this_block, dst_buf, cap, acceleration);
-			if (cs < 0)
+			xfer->pending_pe.b_layout.sizes[idx] = cs;
+			xfer->pending_pe.b_layout.total_bytes += cs;
+			if (cs > 0 && write_compressed_payload(xfer, jobs[i].dst, cs, (size_t)cs == block_bytes))
 				goto block_out;
 		}
 
-		xfer->pending_pe.b_layout.sizes[idx] = cs;
-		xfer->pending_pe.b_layout.total_bytes += cs;
-		if (cs > 0 && write_compressed_payload(xfer, payload, cs, (size_t)cs == block_bytes))
-			goto block_out;
+		pages_left_call -= batch_pages;
 	}
 
 	rc = 0;
 block_out:
+	xfree(jobs);
 	xfree(src_buf);
 	xfree(dst_buf);
 	if (rc < 0)
@@ -957,6 +951,8 @@ static int write_pagemap_loc(struct page_xfer *xfer, struct iovec *iov, u32 flag
 
 static void close_page_xfer(struct page_xfer *xfer)
 {
+	compression_pool_destroy(xfer->comp_pool);
+	xfer->comp_pool = NULL;
 	if (xfer->parent != NULL) {
 		xfer->parent->close(xfer->parent);
 		xfree(xfer->parent);
@@ -972,6 +968,7 @@ static int open_page_local_xfer(struct page_xfer *xfer, int fd_type, unsigned lo
 {
 	u32 pages_id;
 
+	xfer->comp_pool = NULL;
 	xfer->pmi = open_image(fd_type, O_DUMP, img_id);
 	if (!xfer->pmi)
 		return -1;

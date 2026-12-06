@@ -914,6 +914,15 @@ static int setup_opts_from_req(int sk, CriuOpts *req)
 		opts.decompress_threads = req->decompress_threads;
 	}
 
+	if (req->has_compress_threads) {
+		if (req->compress_threads > 1024) {
+			pr_err("Invalid compress_threads value %u (must be 0..1024)\n",
+			       req->compress_threads);
+			goto err;
+		}
+		opts.compress_threads = req->compress_threads;
+	}
+
 	if (check_options())
 		goto err;
 

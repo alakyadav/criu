@@ -670,6 +670,111 @@ static void test_block_compression(void)
 	}
 }
 
+static void test_parallel_compression(void)
+{
+	const size_t nr_jobs = 8;
+	const unsigned int pages_per_job = 16; /* 64 KiB each -> 512 KiB batch */
+	const size_t job_bytes = (size_t)pages_per_job * PAGE_SIZE;
+	const size_t src_size = nr_jobs * job_bytes;
+	const size_t dst_stride = BLOCK_COMPRESSED_SIZE_BOUND(pages_per_job);
+	struct compression_pool *pool = NULL;
+	struct compress_job *jobs;
+	char *src, *dst, *dec;
+	unsigned int baseline_threads;
+	size_t job;
+
+	src = malloc(src_size);
+	dst = malloc(nr_jobs * dst_stride);
+	dec = malloc(job_bytes);
+	jobs = calloc(nr_jobs, sizeof(*jobs));
+	assert(src && dst && dec && jobs);
+
+	for (job = 0; job < nr_jobs; job++) {
+		char *s = src + job * job_bytes;
+		size_t b;
+
+		if (job % 4 == 0) {
+			/* All-zero block */
+			memset(s, 0, job_bytes);
+		} else if (job % 4 == 1) {
+			/* Compressible pattern */
+			for (b = 0; b < job_bytes; b++)
+				s[b] = (char)((job + b) & 0x3f);
+		} else if (job % 4 == 2) {
+			/* High-entropy incompressible raw fallback */
+			uint32_t state = 0x13579bdfU ^ (uint32_t)job;
+
+			for (b = 0; b < job_bytes; b++) {
+				state ^= state << 13;
+				state ^= state >> 17;
+				state ^= state << 5;
+				s[b] = (char)(state >> 24);
+			}
+		} else {
+			/* Force-raw non-zero block */
+			memset(s, (int)(0x40 + job), job_bytes);
+		}
+
+		jobs[job].src = s;
+		jobs[job].dst = dst + job * dst_stride;
+		jobs[job].dst_cap = dst_stride;
+		jobs[job].pages = pages_per_job;
+		jobs[job].acceleration = 1;
+		jobs[job].force_raw = (job % 4 == 3);
+		jobs[job].block_index = (int)job;
+		jobs[job].compressed_size = -1;
+	}
+
+	baseline_threads = count_task_threads();
+
+	/* Serial mode must not spawn worker threads. */
+	assert(compress_jobs_parallel_pool(&pool, jobs, nr_jobs, src_size, 1) == 0);
+	assert(pool == NULL);
+	assert(count_task_threads() == baseline_threads);
+
+	for (job = 0; job < nr_jobs; job++) {
+		if (job % 4 == 0)
+			assert(jobs[job].compressed_size == 0);
+		else if (job % 4 == 1)
+			assert(jobs[job].compressed_size > 0 && (size_t)jobs[job].compressed_size < job_bytes);
+		else
+			assert((size_t)jobs[job].compressed_size == job_bytes);
+		assert(decompress_block(jobs[job].dst, jobs[job].compressed_size, pages_per_job, dec) == 0);
+		assert(memcmp(jobs[job].src, dec, job_bytes) == 0);
+	}
+
+	/* Parallel automatic mode (0) reuses pool workers and produces identical decoded output. */
+	memset(dst, 0xee, nr_jobs * dst_stride);
+	for (job = 0; job < nr_jobs; job++)
+		jobs[job].compressed_size = -1;
+	assert(compress_jobs_parallel_pool(&pool, jobs, nr_jobs, src_size, 0) == 0);
+	for (job = 0; job < nr_jobs; job++) {
+		assert(decompress_block(jobs[job].dst, jobs[job].compressed_size, pages_per_job, dec) == 0);
+		assert(memcmp(jobs[job].src, dec, job_bytes) == 0);
+	}
+
+	/* Second batch reuses the existing pool cleanly. */
+	for (job = 0; job < nr_jobs; job++)
+		jobs[job].compressed_size = -1;
+	assert(compress_jobs_parallel_pool(&pool, jobs, nr_jobs, src_size, 4) == 0);
+	for (job = 0; job < nr_jobs; job++) {
+		assert(decompress_block(jobs[job].dst, jobs[job].compressed_size, pages_per_job, dec) == 0);
+		assert(memcmp(jobs[job].src, dec, job_bytes) == 0);
+	}
+
+	/* Error propagation when a job has invalid page count. */
+	jobs[3].pages = 0;
+	assert(compress_jobs_parallel_pool(&pool, jobs, nr_jobs, src_size, 0) == -1);
+
+	compression_pool_destroy(pool);
+	wait_for_task_threads(baseline_threads);
+
+	free(jobs);
+	free(dec);
+	free(dst);
+	free(src);
+}
+
 #endif
 
 static void test_vma_pagesize(void)
@@ -861,6 +966,7 @@ int main(int argc, char *argv[], char *envp[])
 	test_encoded_stream_zero_batch();
 	test_parallel_decompression();
 	test_block_compression();
+	test_parallel_compression();
 #endif
 
 	pr_msg("OK\n");

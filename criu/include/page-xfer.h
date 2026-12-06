@@ -58,6 +58,7 @@ struct page_xfer {
 	};
 
 	struct page_read *parent;
+	struct compression_pool *comp_pool;
 
 	/*
 	 * Pending pagemap entry for compressed writes.

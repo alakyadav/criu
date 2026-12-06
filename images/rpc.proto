@@ -170,6 +170,12 @@ message criu_opts {
 	/* Plugin-owned namespaced options in PLUGIN.NAME[=VALUE] form. */
 	repeated string			plugin_options		= 77;
 	optional bool			stream			= 78;
+	/*
+	 * Worker concurrency for LZ4 encoding during dump/pre-dump.
+	 * 0 selects automatic concurrency; 1, the default, keeps encoding
+	 * serial. Valid range: 0 through 1024.
+	 */
+	optional uint32			compress_threads	= 79 [default = 1];
 /*	optional bool			check_mounts		= 128;	*/
 }
 
